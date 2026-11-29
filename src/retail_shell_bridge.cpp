@@ -1228,6 +1228,22 @@ bool move_retail_ui_focus(ShellState& shell, RetailSession& retail,
     }
     (void)router.focusTarget(snapshot, current);
     if (!router.moveFocus(snapshot, direction)) {
+        // Equipment only: PM2WIN keeps the current card when a direction
+        // has no candidate. Preserve the existing spatial routing everywhere
+        // else; prevent the source-order fallback at the two right-column
+        // ends (WID1LOC slots 11 and 7, independent of inventory page).
+        if (snapshot.local_input_owner == Pm2LocalInputOwner::ItemSelector &&
+            retail.view().pendingItemSelectorType == 1 &&
+            retail.view().item.functionEnabled) {
+            const auto* card = find_focus_target(snapshot.focus_targets, current);
+            if (card && ((card->source_order == 11 && direction == Pm2FocusDirection::Up) ||
+                         (card->source_order == 7 && direction == Pm2FocusDirection::Down))) {
+                if (!retail.setItemSelectorFocus(current)) return false;
+                shell.ui_focus_semantic_id = current;
+                return true;
+            }
+        }
+
         const bool horizontal = direction == Pm2FocusDirection::Left ||
                                 direction == Pm2FocusDirection::Right;
         if (snapshot.local_input_owner == Pm2LocalInputOwner::NewGameEntry ||
