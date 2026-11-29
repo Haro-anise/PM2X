@@ -1,6 +1,7 @@
 #pragma once
 
 #include "pm2/audio.hpp"
+#include "pm2/fm98.h"
 #include "pm2/resource_provider.hpp"
 #include "pm2/sdl2_compat.hpp"
 
@@ -78,6 +79,10 @@ private:
     std::size_t queuedTargetBytes_{44100U * 2U * 2U};
     std::unique_ptr<MmdPcmStream> midiStream_;
     bool midiPlaying_{};
+    using FmHandle = std::unique_ptr<pm2_fm98, decltype(&pm2_fm98_close)>;
+    FmHandle fmMusic_{nullptr, pm2_fm98_close};
+    FmHandle fmEffect_{nullptr, pm2_fm98_close};
+    std::vector<std::uint8_t> fmEffects_;
     int initializedMidiMode_{-1};
     std::string currentMusic_;
     std::string lastError_;

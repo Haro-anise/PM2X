@@ -112,14 +112,36 @@ if(PM2X_ENABLE_MT32EMU)
   endif()
 endif()
 
+# BSD-2-Clause 98fmplayer: only the headless PMD and OPNA core is built.
+set(FM98_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/98fmplayer)
+add_library(pm2x_fm98 STATIC
+  src/fm98.c
+  ${FM98_DIR}/fmdriver/fmdriver_pmd.c
+  ${FM98_DIR}/fmdriver/fmdriver_common.c
+  ${FM98_DIR}/fmdriver/ppz8.c
+  ${FM98_DIR}/libopna/opna.c
+  ${FM98_DIR}/libopna/opnafm.c
+  ${FM98_DIR}/libopna/opnassg.c
+  ${FM98_DIR}/libopna/opnassg-sinc-c.c
+  ${FM98_DIR}/libopna/opnadrum.c
+  ${FM98_DIR}/libopna/opnaadpcm.c
+  ${FM98_DIR}/libopna/opnatimer.c)
+set_target_properties(pm2x_fm98 PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+target_include_directories(pm2x_fm98 PUBLIC include PRIVATE ${FM98_DIR})
+
 find_library(PM2X_SDL2_LIBRARY NAMES SDL2 SDL2-2.0 libSDL2-2.0.so.0 SDL2-2.0.so.0 REQUIRED)
 find_package(Threads REQUIRED)
 add_executable(pm2x src/native_main.cpp src/sdl_audio.cpp src/fluid_gm.cpp)
 target_include_directories(pm2x PRIVATE include)
-target_link_libraries(pm2x PRIVATE pm2_retail_core pm2x_mt32_bridge ${PM2X_SDL2_LIBRARY} ${CMAKE_DL_LIBS} Threads::Threads)
+target_link_libraries(pm2x PRIVATE pm2_retail_core pm2x_mt32_bridge pm2x_fm98 ${PM2X_SDL2_LIBRARY} ${CMAKE_DL_LIBS} Threads::Threads)
 install(TARGETS pm2x RUNTIME DESTINATION bin)
+install(FILES LICENSE THIRD_PARTY_NOTICES.md DESTINATION share/licenses/pm2x)
+install(FILES third_party/98fmplayer/LICENSE DESTINATION share/licenses/pm2x RENAME 98fmplayer-LICENSE)
 include(CTest)
 if(BUILD_TESTING)
+  add_executable(fm98_backend tests/fm98_backend.c)
+  target_link_libraries(fm98_backend PRIVATE pm2x_fm98)
+  add_test(NAME fm98_backend COMMAND fm98_backend)
   foreach(test IN ITEMS q08_mmd_stream pc98_mouse_cursor_source pc98_xline_raster pc98_pattern_bank_dispatch pc98_userwait_source)
     add_executable(${test} tests/${test}.cpp)
     target_link_libraries(${test} PRIVATE pm2_retail_core)

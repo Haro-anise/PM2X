@@ -93,6 +93,8 @@ void SdlAudioService::shutdown() {
     // Stop the active transport before destroying the synthesizers.
     if (device_ != 0U) SDL_PauseAudioDevice(device_, 1);
     stopMusic();
+    fmEffect_.reset();
+    fmEffects_.clear();
     if (device_ != 0U) {
         SDL_ClearQueuedAudio(device_);
         SDL_CloseAudioDevice(device_);
@@ -156,8 +158,11 @@ void SdlAudioService::playMusic(const std::string& logicalName) {
             // Commit PCM only after the complete VM audio command batch.
             return;
         }
-        lastError_ = "FM/PMD + OPNA synthesizer not available for " + logicalName;
-        std::cerr << "PC-98 audio: " << lastError_ << '\n';
+        fmMusic_.reset(pm2_fm98_open(bytes.data(), bytes.size(), sampleRate_, 0));
+        if (!fmMusic_) throw std::runtime_error("98fmplayer could not load PMD song");
+        currentMusic_ = logicalName;
+        fadeRemaining_ = 0;
+        lastError_.clear();
     } catch (const std::exception& exception) {
         lastError_ = "PC-98 resource read failed for " + logicalName + ": " + exception.what();
         std::cerr << "PC-98 audio: " << lastError_ << '\n';
@@ -184,6 +189,7 @@ void SdlAudioService::stopMusic() {
     // A short already-mixed queue cannot separate old BGM from effect tails.
     // Leave it intact on ordinary STOP/PLAY; hard session reset clears it.
     finishMidi();
+    fmMusic_.reset();
     currentMusic_.clear();
     musicSampleFrames_ = 0U;
     fadeRemaining_ = 0U;
@@ -210,15 +216,24 @@ void SdlAudioService::fadeMusicForTicks(unsigned ticks) {
     std::lock_guard lock(mutex_);
     if (!available() || currentMusic_.empty()) return;
     if (!ticks) { stopMusic(); return; }
-    // Driver CC7 attenuation follows musical ticks; host timer is a safety cap.
-    if (!midiPlaying_ || !midiStream_) return;
+    // MIDI attenuation follows musical ticks. FM uses a music-only host fade; effects are independent.
+    if (!fmMusic_ && (!midiPlaying_ || !midiStream_)) return;
     const auto remaining = std::min(ticks, 360U);
-    midiStream_->beginFade(360U - remaining);
+    if (midiPlaying_ && midiStream_) midiStream_->beginFade(360U - remaining);
     fadeRemaining_ = static_cast<std::uint64_t>(sampleRate_) * remaining / 60U;
 }
 
-void SdlAudioService::playEffect(int /*number*/) {
-    // The public build does not implement FM effects.
+void SdlAudioService::playEffect(int number) {
+    std::lock_guard lock(mutex_);
+    if (!available() || number < 0) return;
+    try {
+        if (fmEffects_.empty()) fmEffects_ = resources_.read("PM2EFC.EFC");
+        FmHandle next(pm2_fm98_effect(fmEffects_.data(), fmEffects_.size(), number, sampleRate_), pm2_fm98_close);
+        if (!next) throw std::runtime_error("invalid FM effect table or index");
+        fmEffect_ = std::move(next);
+        if (!pm2_fm98_active(fmEffect_.get())) fmEffect_.reset();
+        lastError_.clear();
+    } catch (const std::exception& e) { lastError_ = e.what(); }
 }
 
 void SdlAudioService::setupSourceDriver(int mode) {
@@ -226,8 +241,10 @@ void SdlAudioService::setupSourceDriver(int mode) {
     if (!available()) return;
     lastError_.clear();
     if (mode == 2) {
-        // FM synthesis is not available in this build.
         if (musicMode_ == 2) stopMusic();
+        fmEffect_.reset();
+        try { fmEffects_ = resources_.read("PM2EFC.EFC"); }
+        catch (const std::exception& e) { lastError_ = e.what(); }
     } else if (mode == 0 || mode == 1) {
         // M_SETUP_MMD starts the transport; INITMT/INITGM is a later command.
         finishMidi();
@@ -246,6 +263,7 @@ void SdlAudioService::resetSourceDriver(int mode) {
     // M_SETUP_OFF or reload the MIDI sound unit's INIT data.
     setMusicMode(mode);
     stopMusic();
+    fmEffect_.reset();
     lastError_.clear();
 }
 
@@ -320,9 +338,16 @@ void SdlAudioService::initializeSourceMidi(int mode,
 SourceAudioCapabilities SdlAudioService::sourceAudioCapabilities() const {
     std::lock_guard lock(mutex_);
     const auto outputReady = available();
-    SourceAudioBackendProbe fm{
-        outputReady, false, false, false,
-        "FM/PMD + OPNA synthesis backend is not available"};
+    SourceAudioBackendProbe fm{outputReady, true, false, false, {}};
+    try {
+        auto effect = resources_.read("PM2EFC.EFC");
+        FmHandle probe(pm2_fm98_effect(effect.data(), effect.size(), 0, sampleRate_), pm2_fm98_close);
+        fm.initResourceReady = bool(probe);
+        auto song = resources_.read("P1.M");
+        probe.reset(pm2_fm98_open(song.data(), song.size(), sampleRate_, 0));
+        fm.sourceSequenceReady = bool(probe);
+        if (!fm.initResourceReady || !fm.sourceSequenceReady) fm.diagnostic = "98fmplayer could not load FM resources";
+    } catch (const std::exception& e) { fm.diagnostic = e.what(); }
 
     std::vector<std::uint8_t> mt32Init;
     std::vector<std::uint8_t> gmInit;
@@ -411,7 +436,7 @@ SourceAudioCapabilities SdlAudioService::sourceAudioCapabilities() const {
 }
 
 bool SdlAudioService::active() const {
-    return !currentMusic_.empty();
+    return !currentMusic_.empty() || bool(fmEffect_);
 }
 
 void SdlAudioService::producerLoop() {
@@ -459,12 +484,32 @@ void SdlAudioService::fillQueue(std::size_t minimumBytes) {
             break;
         }
         renderedFrames_ += frames;
-        if (currentMusic_.empty()) break;
+        if (!active()) break;
     }
 }
 
 std::vector<std::int16_t> SdlAudioService::renderFrames(std::size_t frameCount) {
     std::vector<std::int16_t> pcm(frameCount * static_cast<std::size_t>(channels_), 0);
+    if (fmMusic_) {
+        pm2_fm98_mask_fm6(fmMusic_.get(), pm2_fm98_effect_busy(fmEffect_.get()));
+        pm2_fm98_render(fmMusic_.get(), pcm.data(), frameCount);
+        if (fadeRemaining_) {
+            for (std::size_t i=0; i<frameCount; ++i) {
+                const auto scale = std::min(1.0, double(fadeRemaining_) / (sampleRate_ * 6.0));
+                for (int c=0;c<2;++c) pcm[2*i+c] = static_cast<std::int16_t>(pcm[2*i+c]*scale);
+                if (fadeRemaining_) --fadeRemaining_;
+            }
+            if (!fadeRemaining_) stopMusic();
+        }
+        if (fmMusic_ && !pm2_fm98_active(fmMusic_.get())) stopMusic();
+    }
+    if (fmEffect_) {
+        std::vector<std::int16_t> fx(frameCount*2U);
+        pm2_fm98_render(fmEffect_.get(),fx.data(),frameCount);
+        for (std::size_t i=0; i<pcm.size();++i)
+            pcm[i]=static_cast<std::int16_t>(std::clamp(int(pcm[i])+int(fx[i]),-32768,32767));
+        if (!pm2_fm98_active(fmEffect_.get())) fmEffect_.reset();
+    }
     if (!midiPlaying_ || !midiStream_) {
         if (muted_.load()) std::fill(pcm.begin(), pcm.end(), 0);
         return pcm;
