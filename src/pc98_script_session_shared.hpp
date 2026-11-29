@@ -174,12 +174,16 @@ std::string kanjiTextCompact(std::string text, std::int32_t maxLength) {
         maxLength) {
         return text;
     }
-    text = compactShiftJisKana(text, kKanjiCompactSmall);
+    // KANJITUME measures the entire string but both passes start at SI+2.
+    if (text.size() < 2U) return text;
+    text = text.substr(0, 2) + compactShiftJisKana(
+        std::string_view(text).substr(2), kKanjiCompactSmall);
     if (static_cast<std::int32_t>(sourceStringLengthUntilSpace(text)) <=
         maxLength) {
         return text;
     }
-    return compactShiftJisKana(text, kKanjiCompactLarge);
+    return text.substr(0, 2) + compactShiftJisKana(
+        std::string_view(text).substr(2), kKanjiCompactLarge);
 }
 
 std::uint64_t nextPc98PaletteRevision(std::uint64_t current) {

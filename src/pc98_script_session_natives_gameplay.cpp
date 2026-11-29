@@ -59,7 +59,8 @@ void Pc98ScriptSession::registerNativesGameplay() {
     // visible indexed PC-98 surface.  Keep these operations explicit so the
     // retail calls no longer pass through NativeApi's generic fallback.
     nativeApi_.registerFunction("PTBK", [this](PmBasicAbiState& state) {
-        selectedPatternBank_ = state.ax;
+        writeVariable(state, "MY_PUT_BANK", state.ax);
+        if (state.callOrigin != PmBasicAbiCallOrigin::Source) selectedPatternBank_ = state.ax;
         // PTBK does not clear the visible surface or alter MY_PUT_MODE.
         // Changing banks therefore preserves an already-composed frame.
         video_.legacyWritePage().selectedBank = selectedPatternBank_;
@@ -76,6 +77,11 @@ void Pc98ScriptSession::registerNativesGameplay() {
     });
     const auto withSourceBank = [this](NativeApi::Function operation) {
         return [this, operation = std::move(operation)](PmBasicAbiState& state) {
+            if (state.callOrigin == PmBasicAbiCallOrigin::Source) {
+                selectedPatternBank_ = readVariable(state, "MY_PUT_BANK");
+                video_.legacyWritePage().selectedBank = selectedPatternBank_;
+                writeVariable(state, "PM2_PTBK_BANK", selectedPatternBank_);
+            }
             if (state.callOrigin != PmBasicAbiCallOrigin::Source ||
                 validPatternBank(selectedPatternBank_)) {
                 operation(state);
@@ -141,7 +147,7 @@ void Pc98ScriptSession::registerNativesGameplay() {
         // These banks cannot compete for the generic PARTBUF locator.
         // Keep their CRT captures in the same bank-owned PT1 representation
         // used by WIDAREA_BACK; enforce their own source capacity.
-        if (!patternDrawTargetVirtual_ &&
+        if (!patternDrawTarget_ &&
             (selectedPatternBank_ == 16 || selectedPatternBank_ == 18)) {
             const auto xBytes = state.ax, y = state.bx;
             const auto widthBytes = state.cx, height = state.dx;
@@ -388,6 +394,7 @@ void Pc98ScriptSession::registerNativesGameplay() {
     nativeApi_.registerFunction("PALET_SET", [this](PmBasicAbiState& state) {
         syncSourcePaletteSkipWords();
         const auto page = state.ax;
+        writeVariable(state,"PM2_PICTUER_NUM",static_cast<std::uint16_t>(page));
         writeVariable(state, "PM2_PALET_RECORD", page);
         writeVariable(state, "PM2_PALET_TARGET", 0);
         writeVariable(state, "PM2_PALET_TABLE", 0);
@@ -453,7 +460,7 @@ void Pc98ScriptSession::registerNativesGameplay() {
         // Daughter selectors write the shared ARA planes themselves. A
         // legacy raster cache would flush its pre-call ARA001 pixels over them.
         std::optional<IndexedAraRasterCache> virtualRaster;
-        if (function < 2 || function > 5)
+        if (function > 5)
             virtualRaster.emplace(video_, virtualBackground_, Pc98Ara::Ara001);
         writeVariable(state, "PM2_PIC_LAST_FUNCTION", function);
         writeVariable(state, "PM2_PIC_ARG1", state.bx);
@@ -477,6 +484,8 @@ void Pc98ScriptSession::registerNativesGameplay() {
             writeVariable(state, "PM2_PIC_COPY_DEST_Y", targetY);
             writeVariable(state, "PM2_PIC_COPY_WIDTH", widthBytes);
             writeVariable(state, "PM2_PIC_COPY_HEIGHT", height);
+            // MOVEVR exits before address calculation for a zero extent.
+            if (widthBytes == 0 || height == 0) return;
             if (sourceXBytes < 0 || sourceY < 0 || targetXBytes < 0 || targetY < 0 ||
                 widthBytes <= 0 || height <= 0 || source.width <= 0 ||
                 source.height <= 0 || target.width <= 0 || target.height <= 0 ||
@@ -574,13 +583,14 @@ void Pc98ScriptSession::registerNativesGameplay() {
             if (thickness <= 0) return;
             if (x1 > x2) std::swap(x1, x2);
             const int left = std::max(x1, 0);
-            const auto& surface = patternDrawTargetVirtual_ ? virtualBackground_ : video_.legacyWritePage();
+            const bool virtualDestination = readVariable(state, "PM2_PIC_COPY_DEST_VIRTUAL") != 0;
+            const auto& surface = virtualDestination ? virtualBackground_ : video_.legacyWritePage();
             const int right = std::min(x2, surface.width - 1);
             const int top = std::max(y, 0);
             const int bottom = std::min(y + thickness - 1, surface.height - 1);
             if (left > right || top > bottom) return;
 
-            auto& target = patternDrawTargetVirtual_ ? virtualBackground_ : video_.legacyWritePage();
+            auto& target = virtualDestination ? virtualBackground_ : video_.legacyWritePage();
             const auto value = static_cast<std::uint8_t>(color & 0x0f);
             auto rowPattern = static_cast<std::uint8_t>(pattern & 0xff);
             const int skippedRows = (top - y) % 8;
@@ -635,7 +645,7 @@ void Pc98ScriptSession::registerNativesGameplay() {
 
         switch (function) {
         case 1: { // ROOM_PIC selector used by TEST; P001..P006.
-            (void)composeRoomPicture(state, state.bx);
+            (void)composeRoomPicture(state, state.bx, true);
             break;
         }
         case 2:
@@ -663,26 +673,30 @@ void Pc98ScriptSession::registerNativesGameplay() {
                                false, 0);
             break;
         case 8: // visible VRAM -> virtual VRAM
+            writeVariable(state, "PM2_PIC_COPY_DEST_VIRTUAL", 1);
             copyRect(video_.legacyWritePage(), virtualBackground_, state.bx, state.cx,
                      state.dx, state.si, state.di, state.bp, function);
             break;
         case 9: // virtual VRAM -> visible VRAM
+            writeVariable(state, "PM2_PIC_COPY_DEST_VIRTUAL", 0);
             copyRect(virtualBackground_, video_.legacyWritePage(), state.bx, state.cx,
                      state.dx, state.si, state.di, state.bp, function);
             break;
         case 10: // virtual VRAM -> virtual VRAM
+            writeVariable(state, "PM2_PIC_COPY_DEST_VIRTUAL", 1);
             copyRect(virtualBackground_, virtualBackground_, state.bx, state.cx,
                      state.dx, state.si, state.di, state.bp, function);
             break;
         case 11: // VVRAM_SET: subsequent pattern puts target the virtual page.
-            patternDrawTargetVirtual_ = true;
+            patternDrawTarget_ = true;
             writeVariable(state, "PM2_PIC_DRAW_TARGET", 1);
             break;
         case 12: // VRAM_SET: subsequent pattern puts target the visible page.
-            patternDrawTargetVirtual_ = false;
+            patternDrawTarget_ = false;
             writeVariable(state, "PM2_PIC_DRAW_TARGET", 0);
             break;
         case 13: { // PIC13N -> KOSO2/OVLAP.ASM, virtual to visible.
+            writeVariable(state, "PM2_PIC_COPY_DEST_VIRTUAL", 0);
             writeVariable(state, "PM2_PIC_OVERLAP_SOURCE_X", state.bx);
             writeVariable(state, "PM2_PIC_OVERLAP_SOURCE_Y", state.cx);
             writeVariable(state, "PM2_PIC_OVERLAP_DEST_X", state.dx);
@@ -805,6 +819,9 @@ void Pc98ScriptSession::registerNativesGameplay() {
             const auto filename = std::string(young ? "FACE10" : "FACE14") +
                                   static_cast<char>(faceByte);
             const auto resource = filename + ".PT1";
+            // PICTUR_14N stores the resident age and the distinct portrait selector.
+            writeVariable(state, "PM2_WD_GIRL_AGE", state.bx);
+            writeVariable(state, "PM2_WD_FACE_GIRL", state.cx);
             writeVariable(state, "PM2_PIC_FACE_AGE", state.bx);
             writeVariable(state, "PM2_PIC_FACE", state.cx);
             writeStringVariable(state, "PM2_PIC_FACE_RESOURCE", resource);
@@ -837,7 +854,8 @@ void Pc98ScriptSession::registerNativesGameplay() {
             writeVariable(state, "PM2_PIC_TEXT_X", state.bx);
             writeVariable(state, "PM2_PIC_TEXT_Y", state.cx);
             writeStringVariable(state, "PM2_PIC_TEXT", text);
-            auto& target = patternDrawTargetVirtual_ ? virtualBackground_ : video_.legacyWritePage();
+            // VRTEXT uses SEGVT, not SSGR. PIC(11/12) only modify SSGR.
+            auto& target = video_.legacyWritePage();
             const auto raster = Pc98VideoWid::rasterizeDirectVtxText(
                 target, pc98GlyphAtlas_.get(), text, state.bx, state.cx,
                 readVariable(state, "PM2_PIC_CHAR_SIZE"),
@@ -868,7 +886,9 @@ void Pc98ScriptSession::registerNativesGameplay() {
             // WID_GAWA_1T. JI_TEXT first lays down W_COL6/W_COL7's rotating
             // checker, then GAWA paints the source's horizontal and vertical
             // highlight bands over it.
-            auto& target = patternDrawTargetVirtual_ ? virtualBackground_ : video_.legacyWritePage();
+            auto& physical = video_.legacyWritePage();
+            auto& target = readVariable(state, "PM2_PIC_COPY_DEST_VIRTUAL") != 0
+                ? virtualBackground_ : physical;
             const auto leftBytes = GraphBytePoint{state.cx, state.dx};
             const auto rightBytes = resolveGraphDestination(
                 DestinationMode::CallerPlusPartHeader, leftBytes,
@@ -893,10 +913,6 @@ void Pc98ScriptSession::registerNativesGameplay() {
                 left, 0, target.width));
             const int x1 = static_cast<int>(std::clamp<std::int64_t>(
                 right, 0, target.width));
-            const int y0 = static_cast<int>(std::clamp<std::int64_t>(
-                top, 0, target.height));
-            const int y1 = static_cast<int>(std::clamp<std::int64_t>(
-                bottom, 0, target.height));
             bool changed = false;
             const auto putPixel = [&](std::int64_t x, std::int64_t y,
                                       std::uint8_t color) {
@@ -924,24 +940,26 @@ void Pc98ScriptSession::registerNativesGameplay() {
                 }
             };
 
-            // JI_TEXT/BOXMCH uses W_COL6=4 and W_COL7=0, rotating the
-            // 0xAA/0x55 checker once per scanline inside BOX_CALC's extent.
-            for (int y = y0; y < y1; ++y) {
-                for (int x = x0; x < x1; ++x) {
-                    putPixel(x, y, ((x - left + y - top) & 1) == 0 ? 4U : 0U);
+            // JI_TEXT/BOXMCH uses SSEFC, independently of SSDES lines.
+            for (int y = std::max(0, state.dx); y < std::min<std::int64_t>(physical.height, bottom); ++y) {
+                for (int x = std::max<std::int64_t>(0, left); x < std::min<std::int64_t>(physical.width, right); ++x) {
+                    const auto offset = static_cast<std::size_t>(y) * physical.width + x;
+                    physical.indexedPixels[offset] = ((x - left + y - top) & 1) == 0 ? 4U : 0U;
+                    physical.alpha[offset] = 255U;
+                    physical.active = true;
                 }
             }
 
-            // WID_GAWA horizontal bands: y, y+1, y+2, y+4 and the four
-            // bottom lines at y+h-3 through y+h. W_COL4/1/2/3 are 0/15/8/7.
+            // WID_GAWA: four top and bottom scanlines inside height.
+            // W_COL4/1/2/3 are 0/15/8/7.
             drawHorizontal(top, 0U);
             drawHorizontal(top + 1, 15U);
             drawHorizontal(top + 2, 8U);
-            drawHorizontal(top + 4, 7U);
-            drawHorizontal(top + state.di - 3, 15U);
-            drawHorizontal(top + state.di - 2, 8U);
-            drawHorizontal(top + state.di - 1, 7U);
-            drawHorizontal(top + state.di, 0U);
+            drawHorizontal(top + 3, 7U);
+            drawHorizontal(top + state.di - 4, 15U);
+            drawHorizontal(top + state.di - 3, 8U);
+            drawHorizontal(top + state.di - 2, 7U);
+            drawHorizontal(top + state.di - 1, 0U);
 
             // WID_GAWA's DLINEV sequence: four left bands, then four right
             // bands. Preserve the source's progressively shortened spans.
@@ -957,52 +975,43 @@ void Pc98ScriptSession::registerNativesGameplay() {
             // WID_GAWA_1T -> WID_KAZA2N calls PT_FRM_KAZARI for FXKAZA
             // records 8..11. The right corners start two byte columns before
             // the requested width; the bottom corners sit four scanlines up.
-            Pc98VisualCatalog visuals;
-            visuals.loadFrameCornerPatterns(provider_.resources());
-            const auto rightCornerByte = rightBytes
-                ? resolveGraphDestination(DestinationMode::CallerPlusPartHeader,
-                                          {rightBytes->xBytes, 0}, {-2, 0})
-                : std::nullopt;
-            const auto bottomCorner = resolveGraphDestination(
-                DestinationMode::CallerPlusPartHeader,
-                {0, state.dx}, {0, state.di});
-            const auto bottomCornerY = bottomCorner
-                ? resolveGraphDestination(DestinationMode::CallerPlusPartHeader,
-                                          {0, bottomCorner->yScanline}, {0, -5})
-                : std::nullopt;
-            if (rightCornerByte && bottomCornerY) {
-                const std::array<GraphBytePoint, 4> cornerOrigins{{
-                    {state.cx, state.dx},
-                    {rightCornerByte->xBytes, state.dx},
-                    {rightCornerByte->xBytes, bottomCornerY->yScanline},
-                    {state.cx, bottomCornerY->yScanline}}};
-                for (std::size_t cornerIndex = 0; cornerIndex < 4; ++cornerIndex) {
-                    const auto* image = visuals.thinFrameCorner(cornerIndex);
-                    if (image == nullptr || image->width <= 0 || image->height <= 0) continue;
-                    const auto origin = toGraphPixelPoint(cornerOrigins[cornerIndex]);
-                    if (!origin) continue;
-                    const auto originX = static_cast<std::int64_t>(origin->xPixels);
-                    const auto originY = static_cast<std::int64_t>(origin->yScanline);
-                    for (int py = 0; py < image->height; ++py) {
-                        const auto y = originY + py;
-                        if (y < 0 || y >= target.height) continue;
-                        for (int px = 0; px < image->width; ++px) {
-                            const auto x = originX + px;
-                            if (x < 0 || x >= target.width) continue;
-                            const auto sourceOffset = static_cast<std::size_t>(py) *
-                                                          static_cast<std::size_t>(image->width) +
-                                                      static_cast<std::size_t>(px);
-                            if (image->alpha[sourceOffset] == 0U) continue;
-                            const auto targetOffset = static_cast<std::size_t>(y) *
-                                                          static_cast<std::size_t>(target.width) +
-                                                      static_cast<std::size_t>(x);
-                            target.indexedPixels[targetOffset] = image->indexedPixels[sourceOffset];
-                            target.alpha[targetOffset] = image->alpha[sourceOffset];
-                            changed = true;
-                        }
-                    }
-                }
+            // PT_P_KAZARI assigns SSGR to ARAVRM before each corner.
+            patternDrawTarget_ = false;
+            writeVariable(state, "PM2_PIC_DRAW_TARGET", 0);
+            // PT_P_KAZARI selects the resident BNK_CLEND, not a fresh file.
+            // Native initialization of this bank is lazy: append FXKAZA
+            // only to the known intact, incomplete initial prefix.
+            auto cornerState = state;
+            selectedPatternBank_ = 15;
+            const auto* cornerBank = findPatternBank(15);
+            if (!cornerBank && provider_.resources().has("FXKAZA.PT1")) {
+                (void)ensureRpgCalendarBank(cornerState);
+                cornerBank = findPatternBank(15);
             }
+            if (cornerBank && cornerBank->records.size() == 61 &&
+                cornerBank->records[60].fileIndex < cornerBank->resources.size() &&
+                cornerBank->resources[cornerBank->records[60].fileIndex] == "FXUNIT.PT1" &&
+                provider_.resources().has("FXKAZA.PT1")) {
+                (void)loadGeneratedPattern(cornerState, "FXKAZA.PT1", true);
+            }
+            const std::array<int, 4> cornerX{
+                state.cx, state.cx + state.si - 2,
+                state.cx + state.si - 2, state.cx};
+            const std::array<int, 4> cornerY{
+                state.dx, state.dx, state.dx + state.di - 5, state.dx + state.di - 5};
+            for (int i = 0; i < 4; ++i) {
+                cornerState.ax = cornerX[i];
+                cornerState.bx = cornerY[i];
+                cornerState.cx = 69 + i; // P_NUM_FXKAZA (61) + KAZA_PT_NUM (8).
+                writeVariable(state, "PM2_PICTUER_NUM", cornerState.cx);
+                blitPattern(cornerState, false, false, 0);
+            }
+            selectedPatternBank_ = 15; // PT_P_KAZARI leaves BNK_CLEND selected.
+            physical.selectedBank = 15;
+            writeVariable(state,"PM2_PTBK_BANK",15);
+            physical.active = true;
+            physical.sourceScript = state.sourceScript;
+            physical.sourceLine = state.sourceLine;
             target.active = target.active || changed;
             if (changed) {
                 target.sourceScript = state.sourceScript;
@@ -1103,6 +1112,13 @@ void Pc98ScriptSession::registerNativesGameplay() {
         // PARADISK MAKE_FLNAME copies the last two DECSTR digits into F1xx.
         // It also overwrites BUFFER even if the subsequent file check fails.
         const auto slot = operation <= 3U ? static_cast<std::int32_t>(slotWord % 100U) : state.bx;
+        if (operation <= 3U) {
+            // PARADISK stores the full input WORD before MAKE_FLNAME takes
+            // the last two decimal digits. Keep it even on missing files.
+            writeVariable(state, "DAT_NUMBER", slotWord);
+            const auto filename = classicSlotPath(slot).filename().string();
+            writeStringVariable(state, "PM2_DISK_FILENAME", filename);
+        }
         if (operation <= 3U && state.callOrigin == PmBasicAbiCallOrigin::Source && state.writeStringVariable)
             state.writeStringVariable("__PM2_VALSTR", asm98::decimalBufferWrites(slotWord, asm98::DecimalBufferMode::Raw));
         writeVariable(state, "PM2_DISK_LAST_OPERATION", operation);
@@ -1150,6 +1166,12 @@ void Pc98ScriptSession::registerNativesGameplay() {
             if (!returnRegisters) {
                 return;
             }
+            // HEADER_GET writes four persistent DATA words before the
+            // wrapper copies them to the BASIC registers.
+            writeVariable(state, "HD_YEAR", save.saveYear);
+            writeVariable(state, "HD_MONTH", save.saveMonth);
+            writeVariable(state, "HD_WEEK", save.saveWeekday);
+            writeVariable(state, "HD_DAY", save.saveDay);
             state.bx = save.saveYear;
             state.cx = save.saveMonth;
             state.dx = save.saveWeekday;
@@ -1845,10 +1867,11 @@ void Pc98ScriptSession::registerNativesGameplay() {
     const auto paintSchedule = [this](PmBasicAbiState& state, int operation) {
         if (logicOnlyRasterSkipForTesting_ && !interactive_) return;
         const auto a=state.ax,b=state.bx,c=state.cx,d=state.dx,si=state.si;
-        const auto oldVirtual=patternDrawTargetVirtual_;
-        patternDrawTargetVirtual_=false;
+        const auto oldVirtual=patternDrawTarget_;
+        patternDrawTarget_=false;
         auto paint=[&](int bank,int record,int x,int y,bool mask=false){
             selectedPatternBank_=bank; state.ax=x;state.bx=y;state.cx=record;
+            writeVariable(state,"PM2_PICTUER_NUM",record); // PT_SCHED_* / PUT_NUMBER
             blitPattern(state,mask,false,0);
         };
         auto& target=video_.legacyWritePage();
@@ -1888,7 +1911,7 @@ void Pc98ScriptSession::registerNativesGameplay() {
             }
         }
         selectedPatternBank_=0;target.selectedBank=0;
-        patternDrawTargetVirtual_=oldVirtual;
+        patternDrawTarget_=oldVirtual;
         state.ax=a;state.bx=b;state.cx=c;state.dx=d;state.si=si;
     };
     nativeApi_.registerFunction("SCHD_OPEN", [this,paintSchedule](PmBasicAbiState& state) {

@@ -774,6 +774,15 @@ void Pc98ScriptSession::registerNativesInputAndMusha() {
         // operation, not a single jump to its terminal coordinates. Keep
         // progress in checkpointed VM variables and the two hardware pages.
         if (function == 13) {
+            // MUSYA_MAPSHIFT writes the five parent DATA words even when
+            // the child returns immediately for a zero shift count.
+            if (!state.retryingPendingCall) {
+                constexpr std::array<const char*, 5> names{
+                    "CH_PARAM01", "CH_PARAM02", "CH_PARAM03", "CH_PARAM04", "CH_PARAM05"};
+                const std::array<int, 5> words{state.bx, state.cx, state.dx, state.si, state.di};
+                for (std::size_t i = 0; i < names.size(); ++i)
+                    writeVariable(state, names[i], static_cast<std::int16_t>(words[i]));
+            }
             const auto count = static_cast<std::uint16_t>(state.di);
             if (count == 0) { state.ax = 0; return; } // before VRAM98START
             const MushaShift delta{static_cast<std::int16_t>(state.bx),
@@ -915,6 +924,11 @@ void Pc98ScriptSession::registerNativesInputAndMusha() {
         if (function == 15) {
             // Use the same selector input and backup lifecycle, but retain
             // the separate RPG window placement and BX return contract.
+            if (!state.retryingPendingCall) {
+                writeVariable(state, "CH_PARAM01", kPc98VirtualDataSelector);
+                writeVariable(state, "CH_PARAM02", static_cast<std::int16_t>(state.si));
+                writeVariable(state, "CH_PARAM03", static_cast<std::int16_t>(state.bx));
+            }
             select(state, false, true);
             return;
         }
@@ -1107,8 +1121,12 @@ void Pc98ScriptSession::registerNativesInputAndMusha() {
         if (function == 3)
             runtime_.setVariable("PM2_PC98_MUSHA_PALETTE_WALK_PENDING", 1);
         if (function == 3) {
+            // PARASET copies sensitivity into CH_PARAM01 once before the
+            // blocking child walk. Resume must not re-read parent DATA.
+            if (firstWalkCall)
+                writeVariable(state, "CH_PARAM01", readVariable(state, "B_KANJUSEI"));
             wwMushaAdapter_.set_walk_event_context(
-                readVariable(state, "B_KANJUSEI"), [this] {
+                readVariable(state, "CH_PARAM01"), [this] {
                     // MUSYAE's XRANDAM(100) uses the same 1..100 conversion
                     // as RANDAM.ASM and consumes one sample from checkpointed
                     // PC-98 random state. This callback is invoked only when
@@ -1146,6 +1164,14 @@ void Pc98ScriptSession::registerNativesInputAndMusha() {
         // not by PM-BASIC.  Bridge that child-owned source producer at the
         // transition into RPG field mode, not in the host renderer.
         if (!state.yield && function == 16) {
+            // PT_YAJI_LD selects real VRAM and clears/reloads bank 13.
+            // A resource cache hit is not equivalent to this explicit load.
+            patternDrawTarget_ = 0;
+            writeVariable(state, "PM2_PIC_DRAW_TARGET", 0);
+            selectedPatternBank_ = 13;
+            video_.legacyWritePage().selectedBank = 13;
+            writeVariable(state, "PM2_PTBK_BANK", 13);
+            clearPattern(state);
             (void)ensureMushaDirectionBank(state);
             // WIDDIRSL_PTLOAD only loads patterns; no OPEN or repaint.
         }

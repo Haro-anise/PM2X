@@ -156,7 +156,8 @@ PM2GameStateView make_game_state_view(const Pc98ScriptSession& session) {
                     (last.nativeCall->name == "EFC" &&
                      last.detail == "EFC source timer wait") ||
                     (last.nativeCall->name == "PIC" &&
-                     last.detail == "PIC(13) OVLAP frame pacing") ||
+                     (last.detail == "PIC(13) OVLAP frame pacing" || last.detail == "PIC(1) pattern overlap pacing")) ||
+                    ((last.nativeCall->name == "PTX" || last.nativeCall->name == "PTF") && last.detail == "PTMD overlap mask pacing") ||
                     ((last.nativeCall->name == "WWGIRL" || last.nativeCall->name == "PIC") &&
                      (last.detail == "WWGIRL smooth fade pacing" ||
                       last.detail == "WIDGIRL OVLAP frame pacing" ||

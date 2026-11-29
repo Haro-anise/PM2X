@@ -92,7 +92,7 @@ void Pc98ScriptSession::observeNativeInvocation(
         command.repeatOnYield = after.repeatOnYield;
         command.yieldReason = after.yieldReason;
         if (isPatternSurfaceNativeName(name)) {
-            command.logicalPage = patternDrawTargetVirtual_ ? 1 : 0;
+            command.logicalPage = patternDrawTarget_;
         }
         if (isPatternBankNativeName(name)) {
             command.bank = selectedPatternBank_;
@@ -616,6 +616,11 @@ void Pc98ScriptSession::commitSourcePaletteTable(const Pc98PaletteTable& table) 
 
 void Pc98ScriptSession::stageResidentPaletteRecord(
     PmBasicAbiState& state, std::int32_t table, std::int32_t record) {
+    // PT_PALET_SET and PT_PALET_SETONLY both execute P_BANK 101.
+    // The script's MY_PUT_BANK and LOADPAT_BANKNUM are not modified.
+    selectedPatternBank_ = 101;
+    video_.legacyWritePage().selectedBank = 101;
+    writeVariable(state, "PM2_PTBK_BANK", 101);
     table = std::clamp(table, 0, 7);
     writeVariable(state, indexedName("PM2_PALET_RECORD", table),
                   std::clamp(record, 0, 15));
@@ -853,13 +858,14 @@ void Pc98ScriptSession::prepareInterruptEfcPaletteTransition() noexcept {
         }
     }
 
-    // PLTF_IN_SET/PLTF_OUT_SET finish with C1PLGET on the original palette.
-    constexpr std::size_t lastColorCode = 7U;
-    const auto& color = source.sourceHsb[lastColorCode];
-    runtime_.setVariable("CLRCDE", static_cast<std::int32_t>(lastColorCode));
-    runtime_.setVariable("CLRVEW", color.hue);
-    runtime_.setVariable("CLRCNS", color.saturation);
-    runtime_.setVariable("CLRBRI", color.brightness);
+    // IN finishes with C1PLGET(0); OUT reads table 1 before the
+    // endpoint edit. C1PLGET uses the live shared PLTNUM words.
+    const auto registers = asm98::c1plget(source.sourceHsb,
+                                         palette_.sourceCodeSlots);
+    runtime_.setVariable("CLRCDE", registers.lastCode);
+    runtime_.setVariable("CLRVEW", registers.lastHsb.hue);
+    runtime_.setVariable("CLRCNS", registers.lastHsb.saturation);
+    runtime_.setVariable("CLRBRI", registers.lastHsb.brightness);
 }
 
 void Pc98ScriptSession::advanceInterruptEfcPaletteTransition() noexcept {
@@ -1324,6 +1330,7 @@ void Pc98ScriptSession::initializeAnimePresentation() {
     anime_.presentedAlpha.assign(anime_.presentedPixels.size(), 0U);
     runtime_.setVariable("PM2_ANIME_ACTIVE", 0);
     runtime_.setVariable("PM2_ANIME_TIMING_CONFIGURED", 0);
+    runtime_.setVariable("PM2_PICTUER_LOAD_BANK", 0);
     runtime_.setVariable("PM2_ANIME_FUNCTION", 0);
     runtime_.setVariable("PM2_ANIME_TYPE", 0);
     runtime_.setVariable("PM2_ANIME_BANK", 0);
@@ -1556,7 +1563,11 @@ void Pc98ScriptSession::initializePatternPresentation() {
     virtualBackground_.width = 320;
     virtualBackground_.height = 400;
     virtualBackground_.alpha.assign(320U * 400U, 0U);
-    patternDrawTargetVirtual_ = false;
+    girlBedBackground_ = RetailBackgroundState{};
+    girlBedBackground_.width = 480;
+    girlBedBackground_.height = 268;
+    girlBedBackground_.alpha.assign(480U * 268U, 0U);
+    patternDrawTarget_ = 0;
     girl_ = RetailGirlState{};
     girl_.width = 640;
     girl_.height = 400;
@@ -1564,6 +1575,10 @@ void Pc98ScriptSession::initializePatternPresentation() {
     girl_.alpha.assign(girl_.indexedPixels.size(), 0U);
 
     runtime_.setVariable("PM2_PTBK_BANK", 0);
+    runtime_.setVariable("MY_PUT_BANK", 0);
+    runtime_.setVariable("PM2_PICTUER_NUM", 0);
+    runtime_.setVariable("PM2_PT_OVERLAP_PENDING", 0);
+    runtime_.setVariable("PM2_PT_OVERLAP_PHASE", 0);
     runtime_.setVariable("PM2_PTMD_MODE", 0);
     runtime_.setVariable("PM2_PT_ACTIVE", 0);
     runtime_.setVariable("PM2_PT_RECORD", -1);
@@ -1599,6 +1614,7 @@ void Pc98ScriptSession::initializePatternPresentation() {
         runtime_.setVariable(indexedName("PM2_PALET_RECORD", table), 0);
     }
     runtime_.setVariable("PM2_PIC_DRAW_TARGET", 0);
+    runtime_.setVariable("PM2_PIC_COPY_DEST_VIRTUAL", 0);
     runtime_.setVariable("PM2_PIC_VIRTUAL_ACTIVE", 0);
     runtime_.setVariable("PM2_PT_LAST_ERROR", 0);
     runtime_.setStringVariable("PM2_PT_LAST_ERROR_TEXT", {});
@@ -2382,6 +2398,11 @@ void Pc98ScriptSession::updateCalendar(PmBasicAbiState& state,
                             readVariable(state, "P_BORTHYEAR[1]"),
                             readVariable(state, "P_BORTHMONTH[1]"),
                             readVariable(state, "P_BORTHDAY[1]")));
+        // BBCTOOL3 CLENDER_03F calculates both ages after DAILY_CHECK,
+        // leaving the second person's birth date in the shared words.
+        writeVariable(state, "BORTH_YEAR", readVariable(state, "P_BORTHYEAR[1]"));
+        writeVariable(state, "BORTH_MONTH", readVariable(state, "P_BORTHMONTH[1]"));
+        writeVariable(state, "BORTH_DAY", readVariable(state, "P_BORTHDAY[1]"));
         if (month == readVariable(state, "P_BORTHMONTH") &&
             day == readVariable(state, "P_BORTHDAY")) {
             writeVariable(state, "FLG_G_BORTH", 1);
@@ -2682,7 +2703,15 @@ void Pc98ScriptSession::updateCalendar(PmBasicAbiState& state,
         // ignores the requested year in CX (WIDCLEND.ASM:393–410,630–665).
         state.cx = monthDays(year, nextMonth);
         state.dx = static_cast<std::uint16_t>(currentWeekday + 1) <= 6U ? currentWeekday + 1 : 0;
+        // WIDCLEN_NXT_E writes the shared next-month words before REG_*.
+        writeVariable(state, "NEXT_M_YEAR", state.ax);
+        writeVariable(state, "NEXT_M_MONTH", state.bx);
+        writeVariable(state, "NEXT_M_ENDDAY", state.cx);
+        writeVariable(state, "NEXT_M_SWEEK", state.dx);
     } else if (operation == 5) {
+        writeVariable(state, "BORTH_YEAR", state.bx);
+        writeVariable(state, "BORTH_MONTH", state.cx);
+        writeVariable(state, "BORTH_DAY", state.dx);
         state.dx = ageAt(year, month, day, state.bx, state.cx, state.dx);
     } else if (operation == 11) {
         auto nextDay = day + 1;
@@ -3340,6 +3369,20 @@ RuntimeResult Pc98ScriptSession::step(std::size_t maxSteps) {
         if (result.loadTargets.empty()) {
             active_ = false;
             return remember(std::move(aggregate));
+        }
+        // TEST.TXT jumps straight to SSRUNS, bypassing MAINLOOP's
+        // SCHEDULE_SYU. In the host --debug convenience mode prepare the
+        // same four resident schedule WORDs as the normal festival entry.
+        // SSALEND sets SCH_NOW=1, so an unprepared schedule (count=0)
+        // otherwise runs unrelated training after the contest. Do not
+        // change retail scripts or the original keyboard-unlocked debug path.
+        if (developerShopsEnabled_ && currentProgram_ == "TEST.TXT" &&
+            result.loadTargets.size() == 1 &&
+            normalized(result.loadTargets.front()) == "SSRUNS.TXT") {
+            runtime_.setVariable("SCHED_SECTION[0]", 4);
+            runtime_.setVariable("SCHED_WORKS[0]", 0);
+            runtime_.setVariable("SCH_COUNT", 1);
+            runtime_.setVariable("SCH_NOW", 0);
         }
         loadProgram(result.loadTargets);
     }

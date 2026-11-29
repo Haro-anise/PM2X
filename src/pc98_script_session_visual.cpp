@@ -228,6 +228,8 @@ bool Pc98ScriptSession::loadFace(PmBasicAbiState& state) {
         // replace that shared pattern bank before PATTAN_PTX draws record 0.
         // Preserve those observable bank effects for TXFACE and TXSYU as well
         // as the decoded face projection used by the page renderer.
+        patternDrawTarget_ = false;
+        writeVariable(state, "PM2_PIC_DRAW_TARGET", 0);
         selectedPatternBank_ = 5;
         video_.legacyWritePage().selectedBank = selectedPatternBank_;
         writeVariable(state, "PM2_PTBK_BANK", selectedPatternBank_);
@@ -256,6 +258,7 @@ bool Pc98ScriptSession::loadFace(PmBasicAbiState& state) {
             setFaceError(state, 1, "TXFACE PT1 record 0 is invalid: " + resource);
             return false;
         }
+        writeVariable(state, "PM2_PICTUER_NUM", 0);
         // PT_FACE sets NUM=0 and invokes C1PATPTX.  The first part must be a
         // drawable image record; a mask-only/end/binary record is an original
         // data error, not a reason to display a placeholder bitmap.
@@ -417,91 +420,63 @@ bool Pc98ScriptSession::composeResourceSurface(
 
 bool Pc98ScriptSession::loadEventSurface(PmBasicAbiState& state,
                                               std::string_view resource) {
-    const auto logicalName = resolvePatternFilename(std::string(resource));
-    if (logicalName.empty()) {
-        throw Error("WWIVENT event resource is empty");
-    }
-    const auto bytes = provider_.resources().read(logicalName);
-    const auto decoded = ClassicPt1Decoder::decode(bytes, logicalName);
-    if (decoded.image.width == 0 || decoded.image.height == 0 ||
-        decoded.image.width % 8U != 0U ||
-        decoded.image.pixels.size() != decoded.image.alpha.size()) {
-        throw Error("WWIVENT PT1 has no byte-aligned drawable image: " + logicalName);
-    }
-    const auto widthBytes = static_cast<int>(decoded.image.width / 8U);
-    const auto height = static_cast<int>(decoded.image.height);
-    const auto expectedWidth = event_.windowType == 0 ? 25 : 35;
-    const auto expectedHeight = event_.windowType == 0 ? 128 : 180;
-    if (widthBytes != expectedWidth || height != expectedHeight) {
-        throw Error("WWIVENT PT1 geometry does not match source window type: " +
-                    logicalName);
-    }
+    // WIDIVENT -> WID_FRAME_IVENT_SMALL/LARGE -> PT_MINI_FRAME.
+    // The frame uses NOWLOAD_BANK and DECSTR's shared decimal scratch.
+    const auto frameNumber = event_.windowType == 0 ? 4 : 3;
+    const auto frameName = event_.windowType == 0 ? "FRM04.PT1" : "FRM03.PT1";
+    selectedPatternBank_ = event_.diskBank;
+    video_.legacyWritePage().selectedBank = selectedPatternBank_;
+    writeVariable(state, "PM2_PTBK_BANK", selectedPatternBank_);
+    if (state.callOrigin == PmBasicAbiCallOrigin::Source && state.writeStringVariable)
+        state.writeStringVariable("__PM2_VALSTR", asm98::decimalBufferWrites(
+            static_cast<std::uint16_t>(frameNumber), asm98::DecimalBufferMode::Raw));
+    auto drawState = state; // WWIVENT does not publish CPU registers to REG_*.
+    if (!loadGeneratedPattern(drawState, frameName, false))
+        throw Error(std::string("WWIVENT required frame load failed: ") + frameName);
+    drawState.ax = event_.xBytes - 2;
+    drawState.bx = event_.y - 8;
+    drawState.cx = 0;
+    writeVariable(state, "PM2_PICTUER_NUM", 0);
+    blitPattern(drawState, false, false, 0);
 
-    event_.widthBytes = widthBytes;
-    event_.height = height;
+    // PICLOAD reads saved FLNM (the original SI pointer) AFTER the frame.
+    std::string name(resource);
+    if (state.callOrigin == PmBasicAbiCallOrigin::Source) {
+        if (!state.readGuestString) throw Error("WWIVENT requires guest DATA");
+        name = state.readGuestString(static_cast<std::uint16_t>(state.si));
+    }
+    const auto logicalName = resolvePatternFilename(name);
+    if (logicalName.empty()) throw Error("WWIVENT event resource is empty");
+    if (!loadGeneratedPattern(drawState, logicalName, false))
+        throw Error("WWIVENT PICLOAD failed: " + logicalName);
+    // PT_PATTERN_LD writes the shared PICTUER LOADPAT_BANKNUM.
+    writeVariable(state, "PM2_PICTUER_LOAD_BANK", event_.diskBank);
+    // PT_PATTERN_PUT selects record zero, not a flattened PT1 preview.
+    const auto* bank = findPatternBank(selectedPatternBank_);
+    if (!bank || bank->records.empty())
+        throw Error("WWIVENT PICLOAD has no record zero: " + logicalName);
+    const auto ref = bank->records.front();
+    const auto& part = bank->files.at(ref.fileIndex).parts.at(ref.partIndex);
+    if (!pt1ImagePixelAt(part, 0, 0))
+        throw Error("WWIVENT record zero is not drawable: " + logicalName);
+    const auto widthBytes = static_cast<int>(part.widthBytes);
+    const auto height = static_cast<int>(part.height);
+    // Keep the window table dimensions independent of record dimensions.
     event_.record = 0;
     event_.resource = logicalName;
     event_.sourceScript = state.sourceScript;
     event_.sourceLine = state.sourceLine;
-    event_.indexedPixels.resize(decoded.image.pixels.size());
-    for (std::size_t index = 0; index < decoded.image.pixels.size(); ++index) {
-        event_.indexedPixels[index] =
-            static_cast<std::uint8_t>(decoded.image.pixels[index] & 0x0fU);
-    }
-    event_.alpha = decoded.image.alpha;
-
-    // WIDIVENT draws the source FRMxx record before PICLOAD. Missing source
-    // frame art is an asset provenance error; never substitute host artwork.
-    const auto frameName = event_.windowType == 0 ? "FRM04.PT1" : "FRM03.PT1";
-    const auto frameBytes = provider_.resources().read(frameName);
-    const auto frame = ClassicPt1Decoder::decode(frameBytes, frameName);
-    if (frame.parts.empty() || frame.parts.front().widthBytes == 0U ||
-        frame.parts.front().height == 0U ||
-        (frame.parts.front().attribute != Pt1Attribute::Compressed &&
-         frame.parts.front().attribute != Pt1Attribute::Uncompressed)) {
-        throw Error(std::string("WWIVENT required frame record missing: ") + frameName);
-    }
-    const auto& part = frame.parts.front();
-    RetailFaceState sourceFrame;
-    sourceFrame.active = true;
-    sourceFrame.destinationXBytes = std::max(0, event_.xBytes - 2);
-    sourceFrame.destinationY = std::max(0, event_.y - 8);
-    sourceFrame.width = static_cast<int>(part.widthBytes) * 8;
-    sourceFrame.height = static_cast<int>(part.height);
-    sourceFrame.resource = frameName;
-    sourceFrame.indexedPixels.resize(static_cast<std::size_t>(sourceFrame.width) *
-                                     static_cast<std::size_t>(sourceFrame.height));
-    sourceFrame.alpha.assign(sourceFrame.indexedPixels.size(), 0U);
-    for (int y = 0; y < sourceFrame.height; ++y) {
-        for (int x = 0; x < sourceFrame.width; ++x) {
-            const auto pixel = pt1ImagePixelAt(part, static_cast<std::size_t>(x),
-                                               static_cast<std::size_t>(y));
-            if (!pixel) throw Error(std::string("WWIVENT invalid frame planes: ") + frameName);
-            const auto index = static_cast<std::size_t>(y) * sourceFrame.width +
-                               static_cast<std::size_t>(x);
-            sourceFrame.indexedPixels[index] = *pixel;
-            sourceFrame.alpha[index] = 255U;
-        }
-    }
-    (void)Pc98VideoWid::drawFace(video_.legacyWritePage(), sourceFrame);
-    // PICLOAD -> PT_PATTERN_LD replaces the selected event disk bank.
-    // PT_PATTERN_PUT keeps that bank selected for later PT commands.
-    selectedPatternBank_ = event_.diskBank;
-    video_.legacyWritePage().selectedBank = selectedPatternBank_;
-    writeVariable(state, "PM2_PTBK_BANK", selectedPatternBank_);
-    auto pictureLoad = state;
-    if (!loadGeneratedPattern(pictureLoad, logicalName, false))
-        throw Error("WWIVENT PICLOAD failed: " + logicalName);
-    RetailFaceState sourceEvent;
-    sourceEvent.active = true;
-    sourceEvent.destinationXBytes = event_.xBytes;
-    sourceEvent.destinationY = event_.y;
-    sourceEvent.width = widthBytes * 8;
-    sourceEvent.height = height;
-    sourceEvent.resource = logicalName;
-    sourceEvent.indexedPixels = event_.indexedPixels;
-    sourceEvent.alpha = event_.alpha;
-    (void)Pc98VideoWid::drawFace(video_.legacyWritePage(), sourceEvent);
+    event_.indexedPixels.resize(static_cast<std::size_t>(widthBytes) * 8U * height);
+    event_.alpha.assign(event_.indexedPixels.size(), 255U);
+    for (int y = 0; y < height; ++y)
+        for (int x = 0; x < widthBytes * 8; ++x)
+            event_.indexedPixels[static_cast<std::size_t>(y) * widthBytes * 8U + x] =
+                *pt1ImagePixelAt(part, x, y);
+    drawState.ax = event_.xBytes;
+    drawState.bx = event_.y;
+    drawState.cx = 0;
+    writeVariable(state, "PM2_PICTUER_NUM", 0);
+    blitPattern(drawState, false, false, 0);
     event_.sourceRasterized = true;
     event_.active = true;
 
@@ -521,38 +496,6 @@ bool Pc98ScriptSession::loadEventSurface(PmBasicAbiState& state,
     writeStringVariable(state, "PM2_EVENT_SOURCE_SCRIPT", event_.sourceScript);
     writeVariable(state, "PM2_EVENT_SOURCE_LINE",
                   static_cast<std::int32_t>(event_.sourceLine));
-    return true;
-}
-
-bool Pc98ScriptSession::loadAnimeBackground(PmBasicAbiState& state,
-                                                std::string_view resource) {
-    const auto logicalName = resolvePatternFilename(std::string(resource));
-    if (logicalName.empty()) {
-        setPatternError(state, 120, "WWANIME background resource is empty");
-        return false;
-    }
-    constexpr std::size_t kWorkPixels = 640U * 400U;
-    if (anime_.basePixels.size() != kWorkPixels ||
-        anime_.baseAlpha.size() != kWorkPixels) {
-        anime_.basePixels.assign(kWorkPixels, 0U);
-        anime_.baseAlpha.assign(kWorkPixels, 0U);
-    } else {
-        std::fill(anime_.basePixels.begin(), anime_.basePixels.end(), 0U);
-        std::fill(anime_.baseAlpha.begin(), anime_.baseAlpha.end(), 0U);
-    }
-    std::size_t changed = 0;
-    if (!composeResourceSurface(state, logicalName, anime_.basePixels,
-                                anime_.baseAlpha, 640, 400, changed)) {
-        return false;
-    }
-    anime_.workingPixels.clear();
-    anime_.workingAlpha = anime_.baseAlpha;
-    anime_.backgroundResource = logicalName;
-    anime_.sourceScript = state.sourceScript;
-    anime_.sourceLine = state.sourceLine;
-    writeVariable(state, "PM2_ANIME_BACKGROUND_PIXELS",
-                  static_cast<std::int32_t>(changed));
-    writeStringVariable(state, "PM2_ANIME_BACKGROUND_RESOURCE", logicalName);
     return true;
 }
 
@@ -610,6 +553,8 @@ void Pc98ScriptSession::restoreAnimeWindowBackup() {
     }
 }
 
+static std::string sourcePatternName(std::string name);
+
 bool Pc98ScriptSession::loadAnimePattern(PmBasicAbiState& state,
                                          std::int32_t bankNumber,
                                          std::string_view resource,
@@ -618,29 +563,47 @@ bool Pc98ScriptSession::loadAnimePattern(PmBasicAbiState& state,
         setPatternError(state, 121, "WWANIME pattern bank is outside BNKNUM tables");
         return false;
     }
-    const auto logicalName = resolvePatternFilename(std::string(resource));
+    selectedPatternBank_ = bankNumber;
+    video_.legacyWritePage().selectedBank = bankNumber;
+    writeVariable(state,"PM2_PTBK_BANK",bankNumber);
+    auto& bank = patternBanks_[bankNumber];
+    if (!append) {
+        const auto generation = bank.generation;
+        bank = {};
+        bank.generation = generation == std::numeric_limits<std::uint64_t>::max() ? 1U : generation + 1U;
+    }
+    const auto logicalName = resolvePatternFilename(
+        state.callOrigin == PmBasicAbiCallOrigin::Source ? sourcePatternName(std::string(resource))
+                                                         : std::string(resource));
     if (logicalName.empty()) {
         setPatternError(state, 120, "WWANIME pattern resource is empty");
         return false;
     }
     try {
-        const auto bytes = provider_.resources().read(logicalName);
+        const auto& resources = provider_.resources();
+        std::optional<std::size_t> looseLimit;
+        const auto location = resources.locate(logicalName);
+        if (state.callOrigin == PmBasicAbiCallOrigin::Source && location &&
+            location->archiveName.empty() && static_cast<std::size_t>(bankNumber) < kPt1BankCapacities.size()) {
+            auto remaining = kPt1BankCapacities[static_cast<std::size_t>(bankNumber)];
+            for (const auto& ref : bank.records) {
+                const auto size = bank.files.at(ref.fileIndex).parts.at(ref.partIndex).recordSizeInBank();
+                if (!size) throw Error("PT1 bank record has no encoded size");
+                remaining -= std::min(remaining, *size);
+            }
+            looseLimit = remaining;
+        }
+        const auto bytes = resources.read(logicalName, looseLimit);
+        if (bytes.empty() || (bytes.size() == 12U && bytes[0] == 0 && bytes[1] == 0 && bytes[10] == 0 && bytes[11] == 0)) {
+            writeVariable(state, "PM2_PT_LAST_ERROR", 0);
+            writeStringVariable(state, "PM2_PT_LAST_ERROR_TEXT", {});
+            writeStringVariable(state, "PM2_ANIME_PATTERN_RESOURCE", logicalName);
+            return true;
+        }
         auto decoded = ClassicPt1Decoder::decode(bytes, logicalName);
         if (decoded.parts.empty()) {
             setPatternError(state, 120, "WWANIME PT1 has no parts: " + logicalName);
             return false;
-        }
-        auto& bank = patternBanks_[bankNumber];
-        if (!append) {
-            bank.files.clear();
-            bank.resources.clear();
-            bank.records.clear();
-            bank.capturedFiles.clear();
-            bank.legacyCapturedFiles.clear();
-            bank.generation = bank.generation ==
-                                      std::numeric_limits<std::uint64_t>::max()
-                                  ? 1U
-                                  : bank.generation + 1U;
         }
         const auto fileIndex = bank.files.size();
         bank.files.push_back(std::move(decoded));
@@ -674,6 +637,12 @@ bool Pc98ScriptSession::blitAnimePattern(PmBasicAbiState& state,
     // decoded host file. A non-mask is a no-op in the mask command; a
     // non-image is a no-op in the image command. Missing records return
     // internally without aborting WIDANIME (retain the host diagnostic).
+    writeVariable(state, "PM2_PICTUER_NUM", static_cast<std::uint16_t>(requestedRecord));
+    if (validPatternBank(bankNumber)) {
+        selectedPatternBank_ = bankNumber;
+        video_.legacyWritePage().selectedBank = bankNumber;
+        writeVariable(state,"PM2_PTBK_BANK",bankNumber);
+    }
     const auto* bank = findPatternBank(bankNumber);
     bool invalidReference = false;
     std::string resourceName;
@@ -768,7 +737,7 @@ bool Pc98ScriptSession::blitAnimePattern(PmBasicAbiState& state,
     return true;
 }
 
-void Pc98ScriptSession::resetAnimeWorkingFrame() {
+void Pc98ScriptSession::resetAnimeWorkingFrame(std::int32_t bankNumber) {
     constexpr std::size_t kPixels = 640U * 400U;
     if (anime_.workingAlpha.size() != kPixels)
         anime_.workingAlpha.assign(kPixels, 0U);
@@ -779,15 +748,8 @@ void Pc98ScriptSession::resetAnimeWorkingFrame() {
     const int left = std::max(0, anime_.cropXBytes) * 8;
     const int top = std::max(0, anime_.cropY);
     auto surface = animeIndexedAraSurface(video_, anime_.windowType);
-    const int right = std::min({left + std::max(0, anime_.cropWidthBytes) * 8,
-                                geometry.widthBytes * 8,
-                                static_cast<int>(surface.width()) - geometry.baseXBytes * 8});
-    const int bottom = std::min({top + std::max(0, anime_.cropHeight),
-                                 geometry.height,
-                                 static_cast<int>(surface.height()) - geometry.baseY});
-    // PT_PATTERN_PUT reads record zero from the current ANIMEPAT_BANK,
-    // not the old flattened image retained by PICLOAD.
-    const auto* bank = findPatternBank(0);
+    // PT_PATTERN_PUT selects LOADPAT_BANKNUM, not a hard-coded bank zero.
+    const auto* bank = findPatternBank(bankNumber);
     if (!bank || bank->records.empty()) return;
     const auto ref = bank->records.front();
     if (ref.fileIndex >= bank->files.size()) return;
@@ -796,12 +758,25 @@ void Pc98ScriptSession::resetAnimeWorkingFrame() {
     const auto& part = file.parts[ref.partIndex];
     if (part.attribute != Pt1Attribute::Compressed &&
         part.attribute != Pt1Attribute::Uncompressed) return;
-    for (int row = top; row < std::min(bottom, static_cast<int>(part.height)); ++row) {
-        for (int x = left; x < std::min(right, static_cast<int>(part.widthBytes) * 8); ++x) {
+    // PARTST::C1PATPTX sends attribute 1 directly to VRMPT; only
+    // compressed attribute 2 goes through OFSUNPLS and FLAGPUTVIEW.
+    const bool raw = part.attribute == Pt1Attribute::Uncompressed;
+    const int sourceLeft = raw ? 0 : left;
+    const int sourceTop = raw ? 0 : top;
+    const int right = std::min({raw ? static_cast<int>(part.widthBytes) * 8
+                                    : left + std::max(0, anime_.cropWidthBytes) * 8,
+                                static_cast<int>(part.widthBytes) * 8,
+                                static_cast<int>(surface.width()) - geometry.baseXBytes * 8 - (raw ? left : 0)});
+    const int bottom = std::min({raw ? static_cast<int>(part.height)
+                                     : top + std::max(0, anime_.cropHeight),
+                                 static_cast<int>(part.height),
+                                 static_cast<int>(surface.height()) - geometry.baseY - (raw ? top : 0)});
+    for (int row = sourceTop; row < bottom; ++row) {
+        for (int x = sourceLeft; x < right; ++x) {
             const auto pixel = pt1ImagePixelAt(part, x, row);
             if (!pixel) continue;
-            const auto px = geometry.baseXBytes * 8 + x;
-            const auto py = geometry.baseY + row;
+            const auto px = geometry.baseXBytes * 8 + x + (raw ? left : 0);
+            const auto py = geometry.baseY + row + (raw ? top : 0);
             surface.setPixel(Pc98PixelX{static_cast<std::uint32_t>(px)},
                              static_cast<std::uint32_t>(py), *pixel);
             anime_.workingAlpha[static_cast<std::size_t>(py) * 640U + px] = 255U;
@@ -1010,11 +985,9 @@ bool Pc98ScriptSession::ensureRpgCalendarBank(PmBasicAbiState& state) {
 // FXCLND=0, FXBIGN=1..10, FXMONTH=11..22, FXWEEK=23..29, FXNUM=30..39.
 bool Pc98ScriptSession::paintSourceCalendar(PmBasicAbiState& state,
                                              bool includeFrame) {
-    if (!ensureRpgCalendarBank(state)) return false;
+    if (!findPatternBank(15) && !ensureRpgCalendarBank(state)) return false;
     const auto savedDisplay = video_.displayPage();
     const auto savedWrite = video_.writePage();
-    const auto savedBank = selectedPatternBank_;
-    const auto savedVirtual = patternDrawTargetVirtual_;
     const auto savedAx = state.ax, savedBx = state.bx, savedCx = state.cx;
     auto savedArguments = state.stringArguments;
     const int baseX = readVariable(state, "PM2_CALENDAR_X");
@@ -1030,12 +1003,17 @@ bool Pc98ScriptSession::paintSourceCalendar(PmBasicAbiState& state,
         return false;
     }
     selectedPatternBank_ = 15;
-    patternDrawTargetVirtual_ = false;
+    patternDrawTarget_ = 0; // PT_CLEND_YEAR/MONTH/WEEK -> ID_GR_SET_VRM
+    writeVariable(state, "PM2_PIC_DRAW_TARGET", 0);
+    writeVariable(state, "PM2_PIC_COPY_DEST_VIRTUAL", 0); // PUT_NUMBER
+    writeVariable(state, "PM2_PTBK_BANK", 15);
+    video_.legacyWritePage().selectedBank = 15;
     bool success = true;
     const auto paint = [&](int record, int x, int y) {
         state.ax = x;
         state.bx = y;
         state.cx = record;
+        writeVariable(state,"PM2_PICTUER_NUM",record);
         blitPattern(state, false, false, 0);
         return readVariable(state, "PM2_PT_LAST_ERROR") == 0;
     };
@@ -1097,8 +1075,7 @@ bool Pc98ScriptSession::paintSourceCalendar(PmBasicAbiState& state,
         surface.height = 400;
     } while (false);
     video_.selectPages(savedDisplay, savedWrite);
-    selectedPatternBank_ = savedBank;
-    patternDrawTargetVirtual_ = savedVirtual;
+    // PICTUER leaves the calendar bank and real SSGR selected.
     state.ax = savedAx; state.bx = savedBx; state.cx = savedCx;
     state.stringArguments = std::move(savedArguments);
     if (success) {
@@ -1113,10 +1090,17 @@ bool Pc98ScriptSession::paintSourceCalendar(PmBasicAbiState& state,
 
 bool Pc98ScriptSession::drawRpgFrameUnit(PmBasicAbiState& state,
                                          std::int32_t destinationY) {
-    if (!ensureRpgCalendarBank(state)) return false;
+    // PT_P_UNIT selects the existing bank; a live replacement must not be
+    // silently rebuilt. Bootstrap only when this host has no bank yet.
+    if (!findPatternBank(15) && !ensureRpgCalendarBank(state)) return false;
+    patternDrawTarget_ = 0; // PT_P_UNIT -> ID_GR_SET_VRM
+    writeVariable(state, "PM2_PIC_DRAW_TARGET", 0);
+    selectedPatternBank_ = 15;
+    writeVariable(state, "PM2_PTBK_BANK", 15);
     state.ax = 77;
     state.bx = destinationY;
     state.cx = 60;
+    writeVariable(state,"PM2_PICTUER_NUM",60);
     blitPattern(state, false, false, 0);
     return readVariable(state, "PM2_PT_LAST_ERROR") == 0;
 }
@@ -1158,7 +1142,7 @@ bool Pc98ScriptSession::paintSourceProfileFields(
     const auto savedBx = state.bx;
     const auto savedCx = state.cx;
     auto savedArguments = state.stringArguments;
-    if (!ensureRpgCalendarBank(state)) {
+    if (!findPatternBank(15) && !ensureRpgCalendarBank(state)) {
         state.ax = savedAx;
         state.bx = savedBx;
         state.cx = savedCx;
@@ -1166,11 +1150,16 @@ bool Pc98ScriptSession::paintSourceProfileFields(
         return false;
     }
     selectedPatternBank_ = 15;
+    patternDrawTarget_ = 0;
+    writeVariable(state, "PM2_PIC_DRAW_TARGET", 0);
+    writeVariable(state, "PM2_PIC_COPY_DEST_VIRTUAL", 0);
+    writeVariable(state, "PM2_PTBK_BANK", 15);
 
     auto paintRecord = [&](int record, int xBytes, int y) {
         state.ax = xBytes;
         state.bx = y;
         state.cx = record;
+        writeVariable(state,"PM2_PICTUER_NUM",record);
         blitPattern(state, false, false, 0);
         if (readVariable(state, "PM2_PT_LAST_ERROR") != 0) return false;
         ++paintedParts;
@@ -1516,18 +1505,19 @@ bool Pc98ScriptSession::paintMushaDirectionPanel(PmBasicAbiState& state,
     const auto oldDisplay = video_.displayPage();
     const auto oldWrite = video_.writePage();
     const auto oldBank = selectedPatternBank_;
-    const auto oldVirtual = patternDrawTargetVirtual_;
+    const auto oldVirtual = patternDrawTarget_;
     const auto oldAx = state.ax, oldBx = state.bx, oldCx = state.cx;
     const auto oldDx = state.dx, oldSi = state.si, oldDi = state.di;
     const auto oldBp = state.bp;
     auto savedArguments = state.stringArguments;
     selectedPatternBank_ = 13;
-    patternDrawTargetVirtual_ = false;
+    patternDrawTarget_ = false;
     bool success = true;
     const auto otherWrite = oldWrite == HardwarePage::Page0
         ? HardwarePage::Page1 : HardwarePage::Page0;
     const bool twoSides = readVariable(state, "PLEAN_MODE") == 1;
     const auto drawRecord = [&](int record) {
+        writeVariable(state,"PM2_PICTUER_NUM",record); // PT_YAJI_PT
         const auto& index = bank->records[static_cast<std::size_t>(record)];
         if (index.fileIndex >= bank->files.size() ||
             index.partIndex >= bank->files[index.fileIndex].parts.size()) return false;
@@ -1561,7 +1551,7 @@ bool Pc98ScriptSession::paintMushaDirectionPanel(PmBasicAbiState& state,
     if (fullRedraw || previous != selected) drawButtons(nextPressed, 5);
     video_.selectPages(oldDisplay, oldWrite);
     selectedPatternBank_ = oldBank;
-    patternDrawTargetVirtual_ = oldVirtual;
+    patternDrawTarget_ = oldVirtual;
     state.ax = oldAx; state.bx = oldBx; state.cx = oldCx;
     state.dx = oldDx; state.si = oldSi; state.di = oldDi; state.bp = oldBp;
     state.stringArguments = std::move(savedArguments);
@@ -1585,7 +1575,7 @@ bool Pc98ScriptSession::composeFrame(PmBasicAbiState& state,
     writeVariable(state, "PM2_FRAME_NUMBER", frameNumber);
     if (frameNumber != 1 && frameNumber != 2 && frameNumber != 50) return true;
 
-    patternDrawTargetVirtual_ = false; // ID_GR_SET_VRM
+    patternDrawTarget_ = false; // ID_GR_SET_VRM
     writeVariable(state, "PM2_PIC_DRAW_TARGET", 0);
 
     if (frameNumber == 50) {
@@ -1602,31 +1592,33 @@ bool Pc98ScriptSession::composeFrame(PmBasicAbiState& state,
             // PT_FRMFULL(50) reloads only FXHPMP into BNK_NORMAL and performs
             // PATTAN_PUT(0), then draws PT_P_UNIT through BNK_CLEND record 60.
             selectedPatternBank_ = 0;
+            writeVariable(state, "PM2_PTBK_BANK", 0);
             if (!loadGeneratedPattern(state, "FXHPMP.PT1", false)) return false;
             state.ax = 0;
             state.bx = 0;
             state.cx = 0;
+            writeVariable(state,"PM2_PICTUER_NUM",0);
             blitPattern(state, false, true, 0);
             if (readVariable(state, "PM2_PT_LAST_ERROR") != 0) return false;
-            if (!drawRpgFrameUnit(state)) return false;
+            // PT_FRMFULL ignores a missing unit record and returns;
+            // WID_FULL_FREAM still repeats the frame on the other page.
+            const bool unitOk = drawRpgFrameUnit(state);
             auto& page = video_.legacyWritePage();
             page.active = true;
             page.resource = "FXHPMP.PT1";
             page.sourceScript = state.sourceScript;
             page.sourceLine = state.sourceLine;
-            return true;
+            return unitOk;
         };
+        bool ok = true;
         for (const auto page : {savedWritePage, otherWritePage}) {
             video_.selectPages(savedDisplayPage, page);
-            if (!drawPageFrame()) {
-                video_.selectPages(savedDisplayPage, savedWritePage);
-                return false;
-            }
+            if (!drawPageFrame()) ok = false;
         }
         video_.selectPages(savedDisplayPage, savedWritePage);
         writeVariable(state, "PM2_FRAME_NUMBER", frameNumber);
         writeStringVariable(state, "PM2_PT_LAST_RESOURCE", video_.legacyWritePage().resource);
-        return true;
+        return ok;
     }
 
     // PT_FRMFULL uses FRMNAMEL/R[BX-1]. The daughter-room middle
@@ -1636,6 +1628,7 @@ bool Pc98ScriptSession::composeFrame(PmBasicAbiState& state,
         ? std::array<const char*, 3>{"FRMMAINL.PT1", "FRMMAINR.PT1", "FRMMAINM.PT1"}
         : std::array<const char*, 3>{"FRMMSYAL.PT1", "FRMMSYAR.PT1", "FXHPMP.PT1"};
     selectedPatternBank_ = 0;
+    writeVariable(state, "PM2_PTBK_BANK", 0);
     clearPattern(state);
     for (const auto* resource : frameResources) {
         if (!loadGeneratedPattern(state, resource, true)) return false;
@@ -1645,15 +1638,19 @@ bool Pc98ScriptSession::composeFrame(PmBasicAbiState& state,
         state.ax = 0;
         state.bx = 0;
         state.cx = record;
+        writeVariable(state,"PM2_PICTUER_NUM",record);
         blitPattern(state, false, true, 0);
         if (readVariable(state, "PM2_PT_LAST_ERROR") != 0) return false;
         changed += readVariable(state, "PM2_PT_PIXEL_COUNT");
     }
+    bool ok = true;
     if (frameNumber == 1) {
         clearPattern(state);
+        writeVariable(state, "PM2_PIC_NUMBER", readVariable(state, "ROOM_PIC"));
+        writeVariable(state, "PM2_PICTUER_NUM", 0); // even an invalid PICNUM
         if (!composeRoomPicture(state, readVariable(state, "ROOM_PIC"))) return false;
-    } else if (!drawRpgFrameUnit(state)) {
-        return false;
+    } else {
+        ok = drawRpgFrameUnit(state);
     }
 
     auto& page = video_.legacyWritePage();
@@ -1678,50 +1675,53 @@ bool Pc98ScriptSession::composeFrame(PmBasicAbiState& state,
         writeVariable(state, "PM2_PT_HEIGHT", 400);
         writeVariable(state, "PM2_PT_PIXEL_COUNT", changed);
     }
-    return true;
+    return ok;
 }
 
 bool Pc98ScriptSession::composeRoomPicture(PmBasicAbiState& state,
-                                           std::int32_t picture) {
-    // PICTUR_01N compares BX with PICMAX=6 and returns without a transfer
-    // when it is out of range. Do not clamp an invalid selector to another
-    // retail painting.
+                                           std::int32_t picture, bool overlap) {
+    // PICTUR_01N uses C1PATEFC(1/0); PT_FRMFULL uses normal PUT.
+    // A suspended PIC(1) must not reload or clear its bank on retry.
     if (picture < 0 || picture >= 6) return true;
-
     const auto resource = "P00" + std::to_string(picture + 1) + ".PT1";
-
-    PmBasicAbiState loadState = state;
-    if (!loadGeneratedPattern(loadState, resource, false)) return false;
-
-    // MYROOM_PIC_PUT -> PATTAN_PTX -> PP_PTX -> C1PATPTX. Keep the
-    // established PTX code as the one writer of the selected indexed page.
-    // PICTUR_01N wraps this in C1PATEFC(1/0): with source PLSMDE=1,
-    // VCXRTW_OL publishes eight rotating BBMASK phases before returning. The
-    // retail P00n records are unmasked 96x104 parts, so the returned page owns
-    // the complete rectangle; this session publishes that final page raster.
-    PmBasicAbiState transfer = state;
-    transfer.ax = 46; // PICMYROOMXX, graph bytes.
-    transfer.bx = 34; // PICMYROOMYY, scanlines.
-    transfer.cx = 0;  // NUM=0.
-    blitPattern(transfer, false, false, 0);
-
-    // PTX coordinates are page-local writes. This object is the complete
-    // 640x400 source page, so its presentation origin is always (0,0); do not
-    // inherit the last narrow PT1 write's destination as a page origin.
-    video_.legacyWritePage().destinationXBytes = 0;
-    video_.legacyWritePage().destinationY = 0;
-    video_.legacyWritePage().resource = resource;
-    video_.legacyWritePage().sourceScript = state.sourceScript;
-    video_.legacyWritePage().sourceLine = state.sourceLine;
-
-    const auto changed = readVariable(state, "PM2_PT_PIXEL_COUNT");
+    const bool pending = overlap && readVariable(state, "PM2_PT_OVERLAP_PENDING") != 0;
+    if (!pending) {
+        auto loadState = state;
+        if (!loadGeneratedPattern(loadState, resource, false)) return false;
+        writeVariable(state, "PM2_PICTUER_NUM", 0);
+    }
+    auto transfer = state;
+    transfer.ax = 46;
+    transfer.bx = 34;
+    transfer.cx = 0;
+    // BBOVLP is separate from PM-BASIC MY_PUT_MODE.
+    const auto savedMode = ptmdOverlapMode_;
+    if (overlap) ptmdOverlapMode_ = 1;
+    try {
+        blitPattern(transfer, false, false, 0, -1, -1, -1, -1, overlap);
+    } catch (...) {
+        ptmdOverlapMode_ = savedMode;
+        throw;
+    }
+    ptmdOverlapMode_ = savedMode;
+    if (transfer.yield) {
+        state.yield = true;
+        state.repeatOnYield = true;
+        state.yieldReason = "PIC(1) pattern overlap pacing";
+    } else if (hostWaitResumeNative_ == "PIC") {
+        hostWaitResumeNative_.clear();
+    }
+    auto& target = patternDrawTarget_ == 3 ? girlBedBackground_ : patternDrawTarget_ ? virtualBackground_ : video_.legacyWritePage();
+    target.destinationXBytes = 0;
+    target.destinationY = 0;
+    target.resource = resource;
+    target.sourceScript = state.sourceScript;
+    target.sourceLine = state.sourceLine;
     writeVariable(state, "PM2_PIC_NUMBER", picture);
-    writeVariable(state, "PM2_PIC_ROOM_ACTIVE", video_.legacyWritePage().active ? 1 : 0);
-    writeVariable(state, "PM2_PIC_ROOM_PIXEL_COUNT", changed);
+    writeVariable(state, "PM2_PIC_ROOM_ACTIVE", target.active ? 1 : 0);
+    writeVariable(state, "PM2_PIC_ROOM_PIXEL_COUNT", readVariable(state, "PM2_PT_PIXEL_COUNT"));
     writeStringVariable(state, "PM2_PIC_ROOM_RESOURCE", resource);
-    // PICTUR(1) and WWFRAME do not publish REG_SI. Resource names are
-    // internal loader temporaries, not a new PM-BASIC string pointer.
-    return true;
+    return readVariable(state, "PM2_PT_LAST_ERROR") == 0;
 }
 
 bool Pc98ScriptSession::composeProfile(PmBasicAbiState& state,
@@ -1731,31 +1731,15 @@ bool Pc98ScriptSession::composeProfile(PmBasicAbiState& state,
         const auto savedWritePage = video_.writePage();
         // WIDPROF_R_* calls only the narrow RPG HUD painters. They do not
         // install FXPROF or clear the current PC-98 page.
-        selectedPatternBank_ = 15;
-        const auto* clend = findPatternBank(15);
-        const bool hasClend = clend != nullptr &&
-            clend->records.size() > 60U &&
-            clend->records[60].fileIndex < clend->resources.size() &&
-            clend->resources[clend->records[60].fileIndex] == "FXUNIT.PT1";
-        if (!hasClend) {
-            constexpr std::array<std::string_view, 9> resources{
-                "FXCLND.PT1", "FXBIGN.PT1", "FXMONTH.PT1", "FXWEEK.PT1",
-                "FXNUM.PT1", "FXCOVER.PT1", "FXBLOOD.PT1", "FXMIDN.PT1",
-                "FXUNIT.PT1"};
-            for (std::size_t i = 0; i < resources.size(); ++i) {
-                if (!loadGeneratedPattern(state, std::string(resources[i]),
-                                          i != 0U)) return false;
-            }
-            clend = findPatternBank(15);
-            if (clend == nullptr || clend->records.size() <= 60U ||
-                clend->records[60].fileIndex >= clend->resources.size() ||
-                clend->resources[clend->records[60].fileIndex] != "FXUNIT.PT1") {
-                setPatternOperationError(state,
-                                         "PT_CLEND_LD did not place FXUNIT at record 60");
-                return false;
-            }
+        if (operation != 8 || readVariable(state, "EQUIP_ICON") == 0 ||
+            readVariable(state, "ARMS_ICON") == 0) {
+            if (!findPatternBank(15) && !ensureRpgCalendarBank(state)) return false;
         }
-
+        if (operation != 8) {
+            patternDrawTarget_ = 0;
+            writeVariable(state, "PM2_PIC_DRAW_TARGET", 0);
+            if (operation == 5) writeVariable(state, "PM2_PIC_COPY_DEST_VIRTUAL", 0);
+        }
         std::size_t paintedParts = 0;
         auto paint = [&](std::int32_t bank, std::int32_t record,
                          std::int32_t x, std::int32_t y) {
@@ -1763,6 +1747,14 @@ bool Pc98ScriptSession::composeProfile(PmBasicAbiState& state,
             state.ax = x;
             state.bx = y;
             state.cx = record;
+            // ICON_PUT uses its own NUM1 and passes CX directly; only
+            // PICTUER's number/cover path changes the shared NUM.
+            if (bank == 15) {
+                patternDrawTarget_ = 0;
+                writeVariable(state, "PM2_PIC_DRAW_TARGET", 0);
+                writeVariable(state,"PM2_PICTUER_NUM",record);
+            }
+            writeVariable(state, "PM2_PTBK_BANK", bank);
             blitPattern(state, false, false, 0);
             if (readVariable(state, "PM2_PT_LAST_ERROR") != 0) return false;
             ++paintedParts;
@@ -1771,10 +1763,16 @@ bool Pc98ScriptSession::composeProfile(PmBasicAbiState& state,
         auto paintDigits = [&](std::int32_t value, int count,
                                int recordBase, int x, int y,
                                int graphBytesPerDigit) {
-            if (value < 0) {
-                setPatternOperationError(state,
-                                         "negative RPG HUD numbers are not source-supported");
-                return false;
+            // DECSTR consumes an unsigned WORD for the mid-size HP/MP field.
+            if (recordBase == 50) value = static_cast<std::uint16_t>(value);
+            // PUT_NUMBER clears the entire seven-byte field, even leading blanks.
+            if (recordBase == 30) {
+                auto& page = video_.legacyWritePage();
+                for (int row = 0; row < 16; ++row)
+                    for (int col = 0; col < count * 8; ++col) {
+                        const auto at = static_cast<std::size_t>(y + row) * 640U + x*8 + col;
+                        page.indexedPixels[at] = 0; page.alpha[at] = 255;
+                    }
             }
             std::string digits = std::to_string(value);
             if (digits.size() > static_cast<std::size_t>(count))
@@ -1791,7 +1789,7 @@ bool Pc98ScriptSession::composeProfile(PmBasicAbiState& state,
                     // PUT_MIDNUM erases leading blank cells through BOXPAL.
                     // On the RPG page those cells use the background palette
                     // zero; retain the source-owned rectangle exactly.
-                    const int width = graphBytesPerDigit * 8;
+                    const int width = (graphBytesPerDigit + 1) * 8; // inclusive VX2=XX1+2
                     for (int row = 0; row < 16; ++row) {
                         const int py = y + row;
                         if (py < 0 || py >= 400) continue;
@@ -1806,23 +1804,31 @@ bool Pc98ScriptSession::composeProfile(PmBasicAbiState& state,
                     }
                     continue;
                 }
-                const int digit = digits[static_cast<std::size_t>(i - offset)] - '0';
-                if (!paint(15, recordBase + digit, destinationX, y)) return false;
+                const char ch = digits[static_cast<std::size_t>(i - offset)];
+                if (ch == '-') {
+                    auto& page = video_.legacyWritePage();
+                    for (int row = y+6; row < y+8; ++row)
+                        for (int col = 0; col < 7; ++col) {
+                            const auto at = static_cast<std::size_t>(row)*640U + destinationX*8 + col;
+                            page.indexedPixels[at] = 3; page.alpha[at] = 255;
+                        }
+                } else if (!paint(15, recordBase + ch - '0', destinationX, y)) return false;
             }
             return true;
         };
 
+        const auto drawHud = [&]() -> bool {
         switch (operation) {
         case 5: // WIDPROF_R_GOLD -> PT_RPGPROF_GOLD -> PUT_NUMBER.
             if (!paintDigits(readVariable(state, "GOLD_GIRL"), 7, 30,
                              70, 107, 1)) return false;
             break;
         case 6: // WIDPROF_R_HP -> PARA_UP_CUT -> PT_RPGPROF_HP.
-            if (!paintDigits(std::min(readVariable(state, "W_HP"), 999), 3, 50,
+            if (!paintDigits(std::min(pc98SignedWordProjection(static_cast<std::uint16_t>(readVariable(state, "W_HP"))), 999), 3, 50,
                              65, 87, 2)) return false;
             break;
         case 7: // WIDPROF_R_MP -> PARA_UP_CUT -> PT_RPGPROF_MP.
-            if (!paintDigits(std::min(readVariable(state, "W_MP"), 999), 3, 50,
+            if (!paintDigits(std::min(pc98SignedWordProjection(static_cast<std::uint16_t>(readVariable(state, "W_MP"))), 999), 3, 50,
                              73, 87, 2)) return false;
             break;
         case 8: { // WIDPROF_R_ARMS -> PT_RPGPROF_ARMS_ICON.
@@ -1883,6 +1889,15 @@ bool Pc98ScriptSession::composeProfile(PmBasicAbiState& state,
             break;
         }
         }
+        return true;
+        };
+        const auto otherWritePage = savedWritePage == HardwarePage::Page0
+                                        ? HardwarePage::Page1 : HardwarePage::Page0;
+        const bool firstOk = drawHud();
+        video_.selectPages(savedDisplayPage, otherWritePage);
+        const bool secondOk = drawHud();
+        video_.selectPages(savedDisplayPage, savedWritePage);
+        if (!firstOk || !secondOk) return false;
         video_.legacyWritePage().active = true;
         video_.legacyWritePage().sourceScript = state.sourceScript;
         video_.legacyWritePage().sourceLine = state.sourceLine;
@@ -1896,50 +1911,6 @@ bool Pc98ScriptSession::composeProfile(PmBasicAbiState& state,
         video_.legacyWritePage().fullScreen = std::all_of(
             video_.legacyWritePage().alpha.begin(), video_.legacyWritePage().alpha.end(),
             [](std::uint8_t value) { return value != 0U; });
-        // WIDPROF_R_* paints the selected write page, then the opposite page,
-        // and restores VRM98WT. The painter above owns the exact PT1 writes;
-        // mirror only that command's source rectangle so page-specific art
-        // outside the HUD remains independently owned.
-        int mirrorXBytes = 0;
-        int mirrorY = 0;
-        int mirrorWidthBytes = 0;
-        int mirrorHeight = 0;
-        switch (operation) {
-        case 5: mirrorXBytes = 70; mirrorY = 107; mirrorWidthBytes = 7; mirrorHeight = 16; break;
-        case 6: mirrorXBytes = 65; mirrorY = 87; mirrorWidthBytes = 6; mirrorHeight = 16; break;
-        case 7: mirrorXBytes = 73; mirrorY = 87; mirrorWidthBytes = 6; mirrorHeight = 16; break;
-        case 8: mirrorXBytes = 68; mirrorY = 136; mirrorWidthBytes = 8; mirrorHeight = 48; break;
-        default: break;
-        }
-        const auto otherWritePage = savedWritePage == HardwarePage::Page0
-                                        ? HardwarePage::Page1
-                                        : HardwarePage::Page0;
-        const auto& sourcePage = video_.page(savedWritePage);
-        auto& destinationPage = video_.page(otherWritePage);
-        const auto validProfilePage = [](const RetailBackgroundState& page) {
-            return page.width == 640 && page.height == 400 &&
-                page.indexedPixels.size() == 640U * 400U &&
-                page.alpha.size() == 640U * 400U;
-        };
-        if (!validProfilePage(sourcePage) ||
-            !validProfilePage(destinationPage)) {
-            setPatternOperationError(state,
-                "WIDPROF two-page update requires complete 640x400 pages");
-            return false;
-        }
-        video_.selectPages(savedDisplayPage, otherWritePage);
-        auto& selectedDestination = video_.legacyWritePage();
-        for (int y = mirrorY; y < mirrorY + mirrorHeight; ++y) {
-            for (int x = mirrorXBytes * 8;
-                 x < (mirrorXBytes + mirrorWidthBytes) * 8; ++x) {
-                const auto pixel = static_cast<std::size_t>(y) * 640U +
-                                   static_cast<std::size_t>(x);
-                selectedDestination.indexedPixels[pixel] =
-                    sourcePage.indexedPixels[pixel];
-                selectedDestination.alpha[pixel] = sourcePage.alpha[pixel];
-            }
-        }
-        video_.selectPages(savedDisplayPage, savedWritePage);
         writeVariable(state, "PM2_PROFILE_MODE", operation);
         writeVariable(state, "PM2_PROFILE_ACTIVE", 1);
         writeVariable(state, "PM2_PROFILE_PIXEL_COUNT",
@@ -1961,13 +1932,18 @@ bool Pc98ScriptSession::composeProfile(PmBasicAbiState& state,
         return true;
     }
     if (operation == 3 || operation == 4) {
-        if (!ensureRpgCalendarBank(state)) return false;
+        if (!findPatternBank(15) && !ensureRpgCalendarBank(state)) return false;
         selectedPatternBank_ = 15;
+        patternDrawTarget_ = 0;
+        writeVariable(state, "PM2_PIC_DRAW_TARGET", 0);
+        if (operation == 3) writeVariable(state, "PM2_PIC_COPY_DEST_VIRTUAL", 0);
+        writeVariable(state, "PM2_PTBK_BANK", 15);
         std::int32_t drawn = 0;
         auto drawRecord = [&](int record, int x, int y) {
             state.ax = x;
             state.bx = y;
             state.cx = record;
+            writeVariable(state,"PM2_PICTUER_NUM",record);
             blitPattern(state, false, false, 0);
             if (readVariable(state, "PM2_PT_LAST_ERROR") != 0) return false;
             ++drawn;
@@ -2032,75 +2008,21 @@ bool Pc98ScriptSession::composeProfile(PmBasicAbiState& state,
         writeStringVariable(state, "PM2_PROFILE_LAST_RESOURCE", "FXPROF.PT1");
         return true;
     }
-    if (!video_.legacyWritePage().active && !composeFrame(state, 1)) return false;
+    if (operation != 1) return false; // outside the eight documented entries
     std::size_t changed = 0;
-    try {
-        const auto bytes = provider_.resources().read("FXPROF.PT1");
-        const auto source = ClassicPt1Decoder::decode(bytes, "FXPROF.PT1");
-        if (source.parts.empty() || source.image.width == 0U ||
-            source.image.height == 0U ||
-            source.image.pixels.size() != source.image.alpha.size()) {
-            setPatternError(state, 1,
-                            "profile PT1 has no drawable part: FXPROF.PT1");
-            return false;
-        }
-
-        // PICTUER.ASM PT_PROFILE_FRM calls PTX(PROFILE_BASE_X,
-        // PROFILE_BASE_Y, P_NUM_FXPROF). PTX uses the caller coordinates as
-        // the destination; the part header's x/y locate source pixels in the
-        // decoded PT1 canvas. Copy only record zero, as the source call does.
-        const auto& part = source.parts[0];
-        if ((part.attribute != Pt1Attribute::Compressed &&
-             part.attribute != Pt1Attribute::Uncompressed) ||
-            part.widthBytes == 0U || part.height == 0U) {
-            setPatternError(state, 1,
-                            "profile PT1 record zero is not a drawable image");
-            return false;
-        }
-        const int sourceX = static_cast<int>(part.x) *
-                            kPc98GraphBytePixelWidth;
-        const int sourceY = static_cast<int>(part.y);
-        const int destinationX = projectPc98GraphByteX(
-            Pc98MainRoomLayout::profileFrame.xBytes);
-        const int destinationY = Pc98MainRoomLayout::profileFrame.yScanline;
-        const int partWidth = static_cast<int>(part.widthBytes) *
-                              kPc98GraphBytePixelWidth;
-        const int partHeight = static_cast<int>(part.height);
-        if (sourceX < 0 || sourceY < 0 ||
-            sourceX > static_cast<int>(source.image.width) - partWidth ||
-            sourceY > static_cast<int>(source.image.height) - partHeight) {
-            setPatternError(state, 1,
-                            "profile PT1 record zero exceeds its source canvas");
-            return false;
-        }
-        for (int row = 0; row < partHeight; ++row) {
-            const int targetY = destinationY + row;
-            if (targetY < 0 || targetY >= 400) continue;
-            for (int column = 0; column < partWidth; ++column) {
-                const int targetX = destinationX + column;
-                if (targetX < 0 || targetX >= 640) continue;
-                const auto sourceIndex =
-                    static_cast<std::size_t>(sourceY + row) *
-                        source.image.width +
-                    static_cast<std::size_t>(sourceX + column);
-                if (source.image.alpha[sourceIndex] == 0U) continue;
-                const auto targetIndex =
-                    static_cast<std::size_t>(targetY) * 640U +
-                    static_cast<std::size_t>(targetX);
-                video_.legacyWritePage().indexedPixels[targetIndex] =
-                    static_cast<std::uint8_t>(
-                        source.image.pixels[sourceIndex] & 0x0fU);
-                video_.legacyWritePage().alpha[targetIndex] =
-                    source.image.alpha[sourceIndex];
-                ++changed;
-            }
-        }
-    } catch (const std::exception& error) {
-        setPatternError(state, 120,
-                        std::string("profile PT1 composition failed: ") +
-                            error.what());
-        return false;
-    }
+    // PT_PROFILE_LD clears/loads bank 3, then PT_PROFILE_FRM selects it.
+    selectedPatternBank_ = 3;
+    patternDrawTarget_ = 0;
+    writeVariable(state, "PM2_PIC_DRAW_TARGET", 0);
+    writeVariable(state, "PM2_PTBK_BANK", 3);
+    if (!loadGeneratedPattern(state, "FXPROF.PT1", false)) return false;
+    state.ax = Pc98MainRoomLayout::profileFrame.xBytes;
+    state.bx = Pc98MainRoomLayout::profileFrame.yScanline;
+    state.cx = 0;
+    writeVariable(state, "PM2_PICTUER_NUM", 0);
+    blitPattern(state, false, false, 0);
+    if (readVariable(state, "PM2_PT_LAST_ERROR") != 0) return false;
+    ++changed;
     if (operation == 1) {
         // WIDPROF_SET -> PT_PROFILE_LD -> PT_PROFILE_FRM -> ALL_SHOW.
         // The frame and unit precede every live profile field on the same
@@ -2210,6 +2132,7 @@ bool Pc98ScriptSession::composeGirl(PmBasicAbiState& state,
     const auto transferCopy = [this, &state, &tagWritePage](
                                   const GirlCopy& copy, std::string_view resource,
                                   int overlapFrame, bool clearGirl) {
+        writeVariable(state, "PM2_PIC_COPY_DEST_VIRTUAL", 0);
         auto& page = video_.legacyWritePage();
         if (page.width != pageWidth || page.height != pageHeight ||
             page.indexedPixels.size() != pageWidth * pageHeight ||
@@ -2251,9 +2174,14 @@ bool Pc98ScriptSession::composeGirl(PmBasicAbiState& state,
     const auto loadGirlBank = [this, &state](int bank, const std::string& first,
                                             const std::string& second = {}) {
         selectedPatternBank_ = bank;
+        writeVariable(state, "PM2_PTBK_BANK", bank);
         clearPattern(state);
         return (first.empty() || loadGeneratedPattern(state, first, true)) &&
                (second.empty() || loadGeneratedPattern(state, second, true));
+    };
+    const auto assignGirlPatternTarget = [this, &state](int target) {
+        patternDrawTarget_ = target;
+        writeVariable(state, "PM2_PIC_DRAW_TARGET", target);
     };
     const auto continueOverlap = [this, &state, &transferCopy, &actorCopy](
                                      int damage, int nextFrame) {
@@ -2334,9 +2262,12 @@ bool Pc98ScriptSession::composeGirl(PmBasicAbiState& state,
             state.yieldReason = "WWGIRL smooth fade pacing";
         };
         const auto stageSmooth = [this, &state, pictureSelector, &loadGirlBank,
-                                  &sceneryResource]() {
+                                  &sceneryResource, &assignGirlPatternTarget]() {
             if (!composeGirl(state, 3, -1, -1, -1, -1, -1, -1,
                              pictureSelector)) return false;
+            assignGirlPatternTarget(0); // GIRL_DAMEG_CLR / GIRL_NORMAL_CLR
+            if (girl_.damage != 0)
+                writeVariable(state, "PM2_PIC_NUMBER", readVariable(state, "ROOM_PIC"));
             return girl_.damage == 0
                 ? loadGirlBank(0, "FRMMAINR.PT1")
                 : loadGirlBank(5, sceneryResource(readVariable(state, "ROOM_PIC")));
@@ -2364,8 +2295,10 @@ bool Pc98ScriptSession::composeGirl(PmBasicAbiState& state,
                 return commitGirlPixels(pixels, alpha, resource);
             };
             if (girl_.damage == 0) {
+                writeVariable(state,"PM2_PICTUER_NUM",0);
                 if (!drawWall(0, 200, 464, 0, 0, "GIRL_DAMEG_CLR")) return false;
             } else {
+                writeVariable(state,"PM2_PICTUER_NUM",0);
                 if (!drawWall(0, 0, 160, 0, 0, "GIRL_NORMAL_CLR") ||
                     !drawWall(5, 34, 46 * 8, 46 * 8, 34, "GIRL_NORMAL_CLR"))
                     return false;
@@ -2612,9 +2545,13 @@ bool Pc98ScriptSession::composeGirl(PmBasicAbiState& state,
         const auto resource = damage == 0 ? "WIDGIRL/PT_GIRL_WALLX"
                                           : "WIDGIRL/PT_GIRL_BEDX";
         if (!isPending) {
+            assignGirlPatternTarget(damage == 0 ? 1 : 3);
+            if (damage == 0)
+                writeVariable(state, "PM2_PIC_NUMBER", readVariable(state, "ROOM_PIC"));
             if (!loadGirlBank(0, "FRMMAINM.PT1", damage == 0
                     ? sceneryResource(readVariable(state, "ROOM_PIC"))
                     : "FRMMAINR.PT1")) return false;
+            writeVariable(state,"PM2_PICTUER_NUM",1); // PT_GIRL_WALL / PT_GIRL_WALL60X
             auto ara = indexedAraSurface(video_, copy.ara);
             ara.putOpaque(sourcePixels, sourceWidth, copyHeight, Pc98ByteX{0}, 0);
         }
@@ -2759,7 +2696,9 @@ bool Pc98ScriptSession::composeGirl(PmBasicAbiState& state,
             return false;
         }
         const GirlCopy faceCopy{Pc98Ara::Ara001, 29, 0, 17, kFaceWindowHeight};
+        assignGirlPatternTarget(1);
         if (!loadGirlBank(0, faceResource)) return false;
+        writeVariable(state,"PM2_PICTUER_NUM",0); // GIRL_PUT
         stageCopy(faceCopy, faceWritePixels);
         if (!transferCopy(faceCopy, "WIDGIRL/PT_GIRL_FACEONLY", -1, false))
             return false;
@@ -2878,6 +2817,7 @@ bool Pc98ScriptSession::composeGirl(PmBasicAbiState& state,
         writeVariable(state, "PM2_WD_GIRL_DRESS", dress);
         writeVariable(state, "PM2_WD_GIRL_DRESS_BODY", dressBody);
         writeVariable(state, "PM2_WD_GIRL_DRESS_BREAST", dressBreast);
+        writeVariable(state, "PM2_WD_GIRL_DAMEG", damage);
     }
 
     // An attempted source composite is unpublished until every ASM-required
@@ -2901,7 +2841,9 @@ bool Pc98ScriptSession::composeGirl(PmBasicAbiState& state,
     };
 
     const auto putActor = [&](const std::string& resource) {
-        return put(resource) && loadGirlBank(0, resource);
+        if (!put(resource) || !loadGirlBank(0, resource)) return false;
+        writeVariable(state,"PM2_PICTUER_NUM",0); // GIRL_PUT mask record
+        return true;
     };
 
     std::string bodyResource = "GIRL" + std::to_string(age) +
@@ -2917,10 +2859,12 @@ bool Pc98ScriptSession::composeGirl(PmBasicAbiState& state,
     //   60-byte virtual page at x=0/38. The completed source operation is
     //   committed below to the selected hardware write page; the semantic
     //   girl snapshot is retained only for diagnostics/save compatibility.
+    assignGirlPatternTarget(damage == 0 ? 1 : 3);
     if (damage != 0) {
         bodyResource = "GIRL10X1.PT1";
         if (!loadGirlBank(0, "FRMMAINM.PT1", "FRMMAINR.PT1") ||
             !loadGirlBank(5, bodyResource)) return false;
+        writeVariable(state,"PM2_PICTUER_NUM",0); // PT_GIRL_SLEEP_BED
         try {
             const auto middle = ClassicPt1Decoder::decode(
                 provider_.resources().read("FRMMAINM.PT1"), "FRMMAINM.PT1");
@@ -3006,6 +2950,7 @@ bool Pc98ScriptSession::composeGirl(PmBasicAbiState& state,
         // into ARA001 BEFORE the body, then copies the complete 38x400 byte
         // rectangle to CRT x=20. Keeping the previous CRT under transparent
         // actor pixels leaves stale clothing and dialogue/background lines.
+        writeVariable(state, "PM2_PIC_NUMBER", readVariable(state, "ROOM_PIC"));
         const auto room = sceneryResource(readVariable(state, "ROOM_PIC"));
         if (!loadGirlBank(0, "FRMMAINM.PT1", room) ||
             !put("FRMMAINM.PT1") || (!room.empty() && !put(room, 46 * 8, 34)))
@@ -3370,6 +3315,7 @@ void Pc98ScriptSession::blitMaskedPattern(PmBasicAbiState& state,
     // MASK_PTX/MASK_PTF execute the mask and image in order. Each command
     // uses its own record header and the image runs even if the mask fails.
     const auto requestedRecord = state.cx;
+    writeVariable(state, "PM2_PICTUER_NUM", static_cast<std::uint16_t>(requestedRecord));
     const auto cropX = useCropRegisters ? state.dx : -1;
     const auto cropY = useCropRegisters ? state.si : -1;
     const auto cropWidth = useCropRegisters ? state.di : -1;
@@ -3385,7 +3331,7 @@ void Pc98ScriptSession::blitMaskedPattern(PmBasicAbiState& state,
     const bool appliedImage = readVariable(state, "PM2_PT_LAST_ERROR") == 0;
     if (appliedMask || appliedImage) {
         writeVariable(state, "PM2_PT_RECORD", requestedRecord);
-        auto& target = patternDrawTargetVirtual_ ? virtualBackground_ : video_.legacyWritePage();
+        auto& target = patternDrawTarget_ == 3 ? girlBedBackground_ : patternDrawTarget_ ? virtualBackground_ : video_.legacyWritePage();
         target.record = requestedRecord;
     }
     writeVariable(state, "PM2_PT_MASK_RECORD", appliedMask ? requestedRecord : -1);
@@ -3498,10 +3444,11 @@ void Pc98ScriptSession::blitPattern(PmBasicAbiState& state,
         return;
     }
 
-    auto& target = patternDrawTargetVirtual_ ? virtualBackground_ : video_.legacyWritePage();
+    auto& target = patternDrawTarget_ == 3 ? girlBedBackground_ : patternDrawTarget_ ? virtualBackground_ : video_.legacyWritePage();
     std::optional<IndexedAraRasterCache> virtualRaster;
-    if (patternDrawTargetVirtual_) {
-        virtualRaster.emplace(video_, virtualBackground_, Pc98Ara::Ara001);
+    if (patternDrawTarget_) {
+        virtualRaster.emplace(video_, patternDrawTarget_ == 3 ? girlBedBackground_ : virtualBackground_,
+                                  patternDrawTarget_ == 3 ? Pc98Ara::Ara003 : Pc98Ara::Ara001);
     }
     const auto surfaceWidth = target.width;
     const auto surfaceHeight = target.height;
@@ -3836,8 +3783,8 @@ void Pc98ScriptSession::blitPattern(PmBasicAbiState& state,
     writeVariable(state, "PM2_PT_WIDTH", partWidth);
     writeVariable(state, "PM2_PT_HEIGHT", partHeight);
     writeVariable(state, "PM2_PT_FULL_SCREEN", target.fullScreen ? 1 : 0);
-    writeVariable(state, "PM2_PT_PAGE", patternDrawTargetVirtual_ ? 1 : 0);
-    writeVariable(state, "PM2_PT_LAYER", patternDrawTargetVirtual_ ? 1 : 0);
+    writeVariable(state, "PM2_PT_PAGE", patternDrawTarget_);
+    writeVariable(state, "PM2_PT_LAYER", patternDrawTarget_);
     writeVariable(state, "PM2_PT_PIXEL_COUNT",
                   static_cast<std::int32_t>(changed));
     writeStringVariable(state, "PM2_PT_LAST_RESOURCE", target.resource);
@@ -3861,10 +3808,11 @@ void Pc98ScriptSession::capturePatternRect(PmBasicAbiState& state) {
         const auto xBytes = state.ax;
         const auto y = state.bx;
         std::optional<IndexedAraRasterCache> virtualRaster;
-        if (patternDrawTargetVirtual_) {
-            virtualRaster.emplace(video_, virtualBackground_, Pc98Ara::Ara001);
+        if (patternDrawTarget_) {
+            virtualRaster.emplace(video_, patternDrawTarget_ == 3 ? girlBedBackground_ : virtualBackground_,
+                                  patternDrawTarget_ == 3 ? Pc98Ara::Ara003 : Pc98Ara::Ara001);
         }
-        const auto& captureSurface = patternDrawTargetVirtual_ ? virtualBackground_ : video_.legacyWritePage();
+        const auto& captureSurface = patternDrawTarget_ == 3 ? girlBedBackground_ : patternDrawTarget_ ? virtualBackground_ : video_.legacyWritePage();
         const auto widthBytes = state.cx;
         const auto height = state.dx;
         writeVariable(state, "PM2_PT_LAST_FUNCTION", 5);
@@ -3969,7 +3917,7 @@ void Pc98ScriptSession::capturePatternRect(PmBasicAbiState& state) {
             static_cast<std::uint32_t>(height)};
         std::optional<CapturedVram> capturedVram;
         try {
-            capturedVram.emplace(patternDrawTargetVirtual_
+            capturedVram.emplace(patternDrawTarget_
                 ? Pc98VideoCommands::capture(
                       video_, captureSurface,
                       static_cast<std::uint32_t>(captureOffset), rectangle)
@@ -4041,7 +3989,7 @@ bool Pc98ScriptSession::captureBackupRect(PmBasicAbiState& state, int bankNumber
     if (widthBytes <= 0 || height <= 0) return false;
 
     const auto oldBank = selectedPatternBank_;
-    const auto oldVirtualTarget = patternDrawTargetVirtual_;
+    const auto oldVirtualTarget = patternDrawTarget_;
     const auto oldAx = state.ax;
     const auto oldBx = state.bx;
     const auto oldCx = state.cx;
@@ -4050,7 +3998,7 @@ bool Pc98ScriptSession::captureBackupRect(PmBasicAbiState& state, int bankNumber
     bool success = false;
     try {
         selectedPatternBank_ = bankNumber;
-        patternDrawTargetVirtual_ = false;
+        patternDrawTarget_ = false;
         video_.legacyWritePage().selectedBank = bankNumber;
         state.ax = xBytes;
         state.bx = y;
@@ -4061,7 +4009,7 @@ bool Pc98ScriptSession::captureBackupRect(PmBasicAbiState& state, int bankNumber
         record = readVariable(state, "PM2_PT_CAPTURE_RECORD");
     } catch (...) {
         selectedPatternBank_ = oldBank;
-        patternDrawTargetVirtual_ = oldVirtualTarget;
+        patternDrawTarget_ = oldVirtualTarget;
         video_.legacyWritePage().selectedBank = oldPageBank;
         state.ax = oldAx;
         state.bx = oldBx;
@@ -4070,7 +4018,7 @@ bool Pc98ScriptSession::captureBackupRect(PmBasicAbiState& state, int bankNumber
         throw;
     }
     selectedPatternBank_ = oldBank;
-    patternDrawTargetVirtual_ = oldVirtualTarget;
+    patternDrawTarget_ = oldVirtualTarget;
     video_.legacyWritePage().selectedBank = oldPageBank;
     state.ax = oldAx;
     state.bx = oldBx;
@@ -4304,11 +4252,11 @@ void Pc98ScriptSession::putLiveBackupSlot(PmBasicAbiState& state, int bankNumber
         restorePatternRecords(state, bankNumber, slot, 1);
     } else {
         const auto oldAx = state.ax, oldBx = state.bx, oldCx = state.cx;
-        const auto oldTarget = patternDrawTargetVirtual_;
+        const auto oldTarget = patternDrawTarget_;
         state.ax = 0; state.bx = 0; state.cx = slot;
-        patternDrawTargetVirtual_ = false;
+        patternDrawTarget_ = false;
         blitPattern(state, false, true, 0);
-        patternDrawTargetVirtual_ = oldTarget;
+        patternDrawTarget_ = oldTarget;
         state.ax = oldAx; state.bx = oldBx; state.cx = oldCx;
     }
 }
@@ -4495,28 +4443,50 @@ void Pc98ScriptSession::drawTextWindowFrame(PmBasicAbiState& state, int type) {
     bool rasterized = false;
     std::string diagnostic;
     if (type >= 16 && type <= 18) {
-        Pc98VideoFrameAssets assets;
-        if (pc98VisualCatalog_ != nullptr) {
-            assets.specialFrame = pc98VisualCatalog_->specialTextFrame();
+        // WID_FLAME_SYU_TEXT -> PT_MINI_FRAME(6,BNK_FACE,x,y).
+        auto draw = state;
+        selectedPatternBank_ = 5;
+        page.selectedBank = 5;
+        writeVariable(state, "PM2_PTBK_BANK", 5);
+        writeVariable(state, "PM2_PICTUER_NUM", 0);
+        clearPattern(draw);
+        if (loadGeneratedPattern(draw, "SSTEXT2.PT1", true)) {
+            draw.ax = x; draw.bx = y; draw.cx = 0;
+            blitMaskedPattern(draw, false);
+            rasterized = readVariable(state, "PM2_PT_LAST_ERROR") == 0;
         }
-        changed = Pc98VideoWid::drawSpecialTextFrame(
-            page, x, y, assets, diagnostic);
-        rasterized = assets.specialFrame != nullptr;
-    } else if (type <= 11 || (type >= 13 && type <= 15) || type == 19) {
+        if (!rasterized) diagnostic = readStringVariable(state, "PM2_PT_LAST_ERROR_TEXT");
+    } else if (type != 4 && type != 12) {
+        // BASE_FLAME -> WID_GAWA_1T -> WID_KAZA2N -> PT_P_KAZARI.
+        // The four corners are resident records 69..72, not catalog copies.
         Pc98VideoFrameAssets assets;
-        if (pc98VisualCatalog_ != nullptr) {
-            for (std::size_t corner = 0; corner < 4U; ++corner) {
-                assets.thinCorners[corner] =
-                    pc98VisualCatalog_->thinFrameCorner(corner);
-                assets.multiCorners[corner] =
-                    pc98VisualCatalog_->multiSelectFrameCorner(corner);
-            }
-            diagnostic = pc98VisualCatalog_->frameCornerDiagnostic();
-        }
         changed = Pc98VideoWid::drawGawaFrame(
-            page, Pc98TextWindowRect{x, y, width, height}, false,
-            assets, false);
+            page, Pc98TextWindowRect{x, y, width, height}, false, assets, false);
         rasterized = width > 0 && height > 0;
+        auto draw = state;
+        selectedPatternBank_ = 15;
+        const auto* bank = findPatternBank(15);
+        if (!bank && provider_.resources().has("FXKAZA.PT1")) {
+            (void)ensureRpgCalendarBank(draw);
+            bank = findPatternBank(15);
+        }
+        if (bank && bank->records.size() == 61 &&
+            bank->records[60].fileIndex < bank->resources.size() &&
+            bank->resources[bank->records[60].fileIndex] == "FXUNIT.PT1" &&
+            provider_.resources().has("FXKAZA.PT1"))
+            (void)loadGeneratedPattern(draw, "FXKAZA.PT1", true);
+        selectedPatternBank_ = 15;
+        page.selectedBank = 15;
+        writeVariable(state, "PM2_PTBK_BANK", 15);
+        const std::array<int,4> cx{x, x + width - 2, x + width - 2, x};
+        const std::array<int,4> cy{y, y, y + height - 5, y + height - 5};
+        for (int i=0; i<4; ++i) {
+            draw.ax=cx[i]; draw.bx=cy[i]; draw.cx=69+i;
+            writeVariable(state, "PM2_PICTUER_NUM", draw.cx);
+            blitPattern(draw, false, false, 0);
+            if (readVariable(state,"PM2_PT_LAST_ERROR") != 0)
+                diagnostic = readStringVariable(state,"PM2_PT_LAST_ERROR_TEXT");
+        }
     }
     (void)changed;
     if (rasterized) {
@@ -4526,7 +4496,8 @@ void Pc98ScriptSession::drawTextWindowFrame(PmBasicAbiState& state, int type) {
     writeStringVariable(state, "PM2_TXFRAME_LAST_ERROR_TEXT", diagnostic);
 }
 
-void Pc98ScriptSession::drawTextFaceFrame(PmBasicAbiState& state, int type) {
+void Pc98ScriptSession::drawTextFaceFrame(PmBasicAbiState& state, int type,
+                                         int standaloneFrame) {
     writeVariable(state, "PM2_TXFRAME_FACE_RASTERIZED", 0);
     writeVariable(state, "PM2_TXFRAME_FACE_X", 0);
     writeVariable(state, "PM2_TXFRAME_FACE_Y", 0);
@@ -4538,7 +4509,7 @@ void Pc98ScriptSession::drawTextFaceFrame(PmBasicAbiState& state, int type) {
     writeStringVariable(state, "PM2_TXFRAME_FACE_RESOURCE", {});
     writeStringVariable(state, "PM2_TXFRAME_FACE_LAST_ERROR_TEXT", {});
     if (!validTextWindow(type) ||
-        readVariable(state, textKey("FACE_BACKUP", type)) == 0) {
+        (standaloneFrame == 0 && readVariable(state, textKey("FACE_BACKUP", type)) == 0)) {
         return;
     }
 
@@ -4546,8 +4517,9 @@ void Pc98ScriptSession::drawTextFaceFrame(PmBasicAbiState& state, int type) {
     // text frame. WIDFREAM.ASM routes ordinary WIDs to PT_MINI_FRAME(1),
     // guardian-star WID 11 to (2), and tournament WIDs 16..18 to (5).
     // PICTUER.ASM loads FRM01/FRM02 or masked SSFACE in BNK_FACE=5.
-    const bool profileWindow = type >= 16 && type <= 18;
-    const bool guardianStarWindow = type == 11;
+    const bool profileWindow = standaloneFrame == 0 && type >= 16 && type <= 18;
+    const bool guardianStarWindow = standaloneFrame == 2 ||
+        (standaloneFrame == 0 && type == 11);
     const bool maskedFrame = profileWindow;
     const std::string_view frameResource = profileWindow ? "SSFACE.PT1"
         : guardianStarWindow ? "FRM02.PT1" : "FRM01.PT1";
@@ -4564,6 +4536,14 @@ void Pc98ScriptSession::drawTextFaceFrame(PmBasicAbiState& state, int type) {
         return;
     }
 
+    // PT_MINI_FRAME calls ID_GR_SET_VRM even when the caller previously
+    // selected a virtual pattern destination through PIC(11).
+    patternDrawTarget_ = false;
+    writeVariable(state, "PM2_PIC_DRAW_TARGET", 0);
+    if (!maskedFrame && state.callOrigin == PmBasicAbiCallOrigin::Source && state.writeStringVariable)
+        state.writeStringVariable("__PM2_VALSTR", asm98::decimalBufferWrites(
+            static_cast<std::uint16_t>(frameNumber), asm98::DecimalBufferMode::Raw));
+    writeVariable(state, "PM2_PICTUER_NUM", 0);
     selectedPatternBank_ = 5; // PICTUER.ASM BNK_FACE.
     video_.legacyWritePage().selectedBank = selectedPatternBank_;
     writeVariable(state, "PM2_PTBK_BANK", selectedPatternBank_);
@@ -4582,10 +4562,12 @@ void Pc98ScriptSession::drawTextFaceFrame(PmBasicAbiState& state, int type) {
                 readStringVariable(state, "PM2_PT_LAST_ERROR_TEXT"));
         return;
     }
-    state.ax = faceX - frameXOffset;
-    state.bx = faceY - frameYOffset;
-    state.cx = 0; // PT_MINI_FRAME puts its frame at pattern record 0.
-    blitPattern(state, maskedFrame, false, 0);
+    auto draw = state;
+    draw.ax = faceX - frameXOffset;
+    draw.bx = faceY - frameYOffset;
+    draw.cx = 0; // PT_MINI_FRAME puts its frame at pattern record 0.
+    if (maskedFrame) blitMaskedPattern(draw, false);
+    else blitPattern(draw, false, false, 0);
     if (readVariable(state, "PM2_PT_LAST_ERROR") != 0) {
         writeVariable(state, "PM2_TXFRAME_FACE_LAST_ERROR", 1);
         writeStringVariable(

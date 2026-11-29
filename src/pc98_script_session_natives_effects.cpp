@@ -97,7 +97,15 @@ void Pc98ScriptSession::registerNativesEffects() {
             auto resource = state.callOrigin == PmBasicAbiCallOrigin::Source && state.readGuestString
                 ? state.readGuestString(static_cast<std::uint16_t>(state.si))
                 : (state.stringArguments.empty() ? std::string{} : state.stringArguments.front());
-            if (resource.empty()) {
+            // PAT_FLNSET copies at most 20 bytes, stopping at <= space,
+            // and appends the selected driver extension unconditionally.
+            // Keep the host-generated resource API's explicit suffix support.
+            const bool sourceCall = state.callOrigin == PmBasicAbiCallOrigin::Source;
+            if (sourceCall) {
+                const auto end = std::find_if(resource.begin(), resource.end(),
+                    [](unsigned char byte) { return byte <= 0x20; });
+                resource.resize(std::min<std::size_t>(20, end - resource.begin()));
+            } else if (resource.empty()) {
                 throw Error("MUSIC(0) requires a source music resource");
             }
             const auto separator = resource.find_last_of("/\\");
@@ -105,7 +113,7 @@ void Pc98ScriptSession::registerNativesEffects() {
                                            ? resource
                                            : resource.substr(separator + 1U));
             const auto extension = basename.rfind('.');
-            if (extension != std::string::npos) basename.resize(extension);
+            if (!sourceCall && extension != std::string::npos) basename.resize(extension);
             const int initMode = basename == "INITMT" ? 0 :
                                  basename == "INITGM" ? 1 : -1;
             if (initMode >= 0) {
@@ -119,7 +127,7 @@ void Pc98ScriptSession::registerNativesEffects() {
                                 " is unsupported: " +
                                 sourceAudioCapabilities_.unavailableReason(initMode));
                 }
-                if (resource.find('.') == std::string::npos) resource += ".MMD";
+                if (sourceCall || resource.find('.') == std::string::npos) resource += ".MMD";
                 audio_.midiInitialized = true;
                 audio_.command = RetailAudioCommandKind::InitializeSourceMidi;
                 audio_.currentNumber = -1;
@@ -129,7 +137,7 @@ void Pc98ScriptSession::registerNativesEffects() {
                 hostCommand = true;
                 break;
             }
-            if (resource.find('.') == std::string::npos) {
+            if (sourceCall || resource.find('.') == std::string::npos) {
                 resource += audio_.musicMode == 2 ? ".M" : ".MMD";
             }
             audio_.command = RetailAudioCommandKind::PlayNamed;
@@ -558,6 +566,7 @@ void Pc98ScriptSession::registerNativesEffects() {
             int saturation = 100;
             int brightness = 100;
             int white = 0;
+            int hue = 0;
             if (kind == Pc98EfcSelector::FadeIn) brightness = n * 5;
             else if (kind == Pc98EfcSelector::FadeOut) brightness = 100 - n * 5;
             else if (kind == Pc98EfcSelector::WhiteIn) {
@@ -566,19 +575,41 @@ void Pc98ScriptSession::registerNativesEffects() {
             } else if (kind == Pc98EfcSelector::WhiteOut) {
                 saturation = 100 - n * 5;
                 white = n * 5;
+            } else if (kind == Pc98EfcSelector::BrightnessIn) {
+                brightness = saturation = 50 + std::min(n, 10) * 5;
+            } else if (kind == Pc98EfcSelector::BrightnessOut) {
+                brightness = saturation = 100 - std::min(n, 10) * 5;
+            } else if (kind == Pc98EfcSelector::FastWhite) {
+                const int step = std::min(n, 6);
+                white = (step <= 3 ? step : 6 - step) * 20;
+            } else if (kind == Pc98EfcSelector::ColorBack) {
+                hue = std::min(n + 1, 9) * 20;
+                white = std::min(n + 1, 9) * 4;
+            } else if (kind == Pc98EfcSelector::ColorReturn) {
+                hue = 180 - std::min(n + 1, 9) * 20;
+                white = 36 - std::min(n + 1, 9) * 4;
+            } else if (kind == Pc98EfcSelector::Black) {
+                brightness = 0;
+            } else if (kind == Pc98EfcSelector::White) {
+                white = 100;
+            } else if (kind == Pc98EfcSelector::Down50Percent) {
+                brightness = saturation = 50;
             } else return;
-            runtime_.setVariable("CRXVEW", 0);
+            runtime_.setVariable("CRXVEW", hue);
             runtime_.setVariable("CRXCNS", saturation);
             runtime_.setVariable("CRXBRI", brightness);
             runtime_.setVariable("CRXWHI", white);
         };
         const auto sourceFadeMessageMode = [this](Pc98EfcSelector kind) {
             if (kind == Pc98EfcSelector::FadeIn ||
-                kind == Pc98EfcSelector::WhiteIn)
+                kind == Pc98EfcSelector::WhiteIn ||
+                kind == Pc98EfcSelector::WhiteFlash ||
+                kind == Pc98EfcSelector::FastWhite ||
+                kind == Pc98EfcSelector::Down50Percent)
                 runtime_.setVariable("PM2_PC98_MESSAGE_MODE", 0);
-            else if (kind == Pc98EfcSelector::FadeOut)
+            else if (kind == Pc98EfcSelector::FadeOut || kind == Pc98EfcSelector::Black)
                 runtime_.setVariable("PM2_PC98_MESSAGE_MODE", 1);
-            else if (kind == Pc98EfcSelector::WhiteOut)
+            else if (kind == Pc98EfcSelector::WhiteOut || kind == Pc98EfcSelector::White)
                 runtime_.setVariable("PM2_PC98_MESSAGE_MODE", 2);
         };
 
@@ -656,7 +687,27 @@ void Pc98ScriptSession::registerNativesEffects() {
 
                 if (selector == Pc98EfcSelector::WhiteFlash) {
                     videoEffects_.advancePhase();
+                    const auto pulse = videoEffects_.state().phase;
+                    // WHTFLS saves CRX after the normal frame, writes the
+                    // white pulse registers, then restores them immediately
+                    // after the dark pulse before the next DSPWAIT.
+                    constexpr std::array<const char*,4> words{
+                        "CRXVEW", "CRXCNS", "CRXBRI", "CRXWHI"};
+                    if (pulse % 3U == 1U) {
+                        for (const auto* word : words)
+                            runtime_.setVariable(std::string("PM2_WHTFLS_SAVED_") + word,
+                                                 runtime_.variable(word));
+                    }
                     commitEfcPalettePhase();
+                    if (pulse % 3U == 2U) {
+                        constexpr std::array<int,4> whiteWords{0,10,100,60};
+                        for (std::size_t i=0; i<words.size(); ++i)
+                            runtime_.setVariable(words[i], whiteWords[i]);
+                    } else if (pulse % 3U == 0U) {
+                        for (const auto* word : words)
+                            runtime_.setVariable(word, runtime_.variable(
+                                std::string("PM2_WHTFLS_SAVED_") + word));
+                    }
                     if (videoEffects_.state().phase >= 9U) {
                         // WHTFLS writes its third dark pulse after the ninth
                         // wait, then immediately restores table 0 with
@@ -730,6 +781,10 @@ void Pc98ScriptSession::registerNativesEffects() {
                         sourceFadeCrxGlobals(selector,
                             videoEffects_.state().phase);
                     }
+                    // COLBCK/COLRET update CRX before the next DSPWAIT.
+                    if (selector == Pc98EfcSelector::ColorBack ||
+                        selector == Pc98EfcSelector::ColorReturn)
+                        sourceFadeCrxGlobals(selector, videoEffects_.state().phase);
                     videoEffects_.setWaitTicks(2);
                 }
             }
@@ -769,6 +824,7 @@ void Pc98ScriptSession::registerNativesEffects() {
             } else if (selector == Pc98EfcSelector::ColorReturn) {
                 videoEffects_.advancePhase();
                 commitPaletteTableZero();
+                sourceFadeCrxGlobals(selector, 9);
             } else {
                 const unsigned terminalPhase =
                     selector == Pc98EfcSelector::WhiteFlash ? 9U :
@@ -781,6 +837,7 @@ void Pc98ScriptSession::registerNativesEffects() {
                 commitEfcPalettePhase();
                 if (selector == Pc98EfcSelector::WhiteFlash)
                     commitPaletteTableZero();
+                sourceFadeCrxGlobals(selector, terminalPhase);
                 sourceFadeMessageMode(selector);
             }
         }
@@ -788,7 +845,9 @@ void Pc98ScriptSession::registerNativesEffects() {
             selector == Pc98EfcSelector::White ||
             selector == Pc98EfcSelector::Down50Percent) {
             capturePalette();
+            sourceFadeCrxGlobals(selector, 0);
             commitEfcPalettePhase();
+            sourceFadeMessageMode(selector);
         }
         if (selector == Pc98EfcSelector::NormalColor) {
             // NORMIN: C1PLSET(0) walks the shared PLTNUM by PALET slot,
@@ -850,6 +909,11 @@ void Pc98ScriptSession::registerNativesEffects() {
         case 23: { // PLTINT_WO: asynchronous white-out
             capturePalette();
             prepareInterruptEfcPaletteTransition();
+            // PLTF_IN_SET/OUT_SET and PLTINTSW both set message mode
+            // immediately, not when the asynchronous overlap completes.
+            writeVariable(state, "PM2_PC98_MESSAGE_MODE",
+                selector == Pc98EfcSelector::InterruptFadeOut ? 1 :
+                selector == Pc98EfcSelector::InterruptWhiteOut ? 2 : 0);
             // PLTINTSW resets INT_V_COUNT, NOT the persistent interval.
             // WIDMUSYA's PLTINTSPD(4) can leave it at five ticks.
             videoEffects_.setWaitTicks(std::max(1, runtime_.variable(
@@ -942,6 +1006,10 @@ void Pc98ScriptSession::registerNativesEffects() {
             if (hostWaitResumeNative_ == "WWANIME") hostWaitResumeNative_.clear();
             return;
         }
+        // PT_VRAM_ID_ALL_ASSIGN runs even for an out-of-range selector.
+        patternDrawTarget_ = false;
+        writeVariable(state, "PM2_PIC_DRAW_TARGET", 0);
+        writeVariable(state, "PM2_PIC_COPY_DEST_VIRTUAL", 0);
         if (state.bx < 0 || state.bx > 2) {
             throw Error("WWANIME window type is outside 0..2");
         }
@@ -954,6 +1022,12 @@ void Pc98ScriptSession::registerNativesEffects() {
             writeVariable(state, "PM2_ANIME_TYPE", anime_.windowType);
             return;
         }
+        // PICTUER LOADPAT_BANKNUM is independent of PM-BASIC MY_PUT_BANK.
+        const auto loadBank = [&]() { return readVariable(state, "PM2_PICTUER_LOAD_BANK"); };
+        const auto setLoadBank = [&](int bank) {
+            writeVariable(state, "PM2_PICTUER_LOAD_BANK", bank);
+            anime_.bank = bank;
+        };
         const auto resource = [&]() -> std::string {
             if (state.callOrigin == PmBasicAbiCallOrigin::Source) {
                 if (!state.readGuestByte) throw Error("WWANIME requires guest DATA");
@@ -1043,6 +1117,10 @@ void Pc98ScriptSession::registerNativesEffects() {
                 anime_.widthBytes + 2, anime_.height + 16};
             (void)Pc98VideoWid::drawGawaFrame(
                 video_.legacyWritePage(), frame, false, assets, false);
+            selectedPatternBank_ = 15;
+            video_.legacyWritePage().selectedBank = 15;
+            writeVariable(state,"PM2_PTBK_BANK",15);
+            writeVariable(state, "PM2_PICTUER_NUM", 72); // PT_P_KAZARI, last corner
             writeVariable(state, "PM2_ANIME_FRAME_LAST_ERROR",
                           diagnostic.empty() ? 0 : 1);
             writeStringVariable(state, "PM2_ANIME_FRAME_LAST_ERROR_TEXT",
@@ -1091,7 +1169,7 @@ void Pc98ScriptSession::registerNativesEffects() {
             }
             drawAnimeFrame();
             anime_.active = true;
-            anime_.bank = 0;
+            anime_.bank = loadBank();
             anime_.lastPatternRecord = -1;
             anime_.presentModifier = 0;
             anime_.cropXBytes = 0;
@@ -1111,15 +1189,23 @@ void Pc98ScriptSession::registerNativesEffects() {
             break;
         case 3: { // picture/background load; also seeds bank 0 record numbering
             const auto name = resource();
-            if (name.empty() || !loadAnimePattern(state, 0, name, false) ||
-                !loadAnimeBackground(state, name)) {
+            setLoadBank(0);
+            if (!loadAnimePattern(state, 0, name, false)) {
                 throw Error("WWANIME picture load failed");
             }
+            // PICLOAD loads records only; it does not compose or clear the ARA.
+            anime_.backgroundResource = readStringVariable(state, "PM2_ANIME_PATTERN_RESOURCE");
             anime_.active = true;
             break;
         }
         case 4: { // copy loaded background to the ARA work page
-            resetAnimeWorkingFrame();
+            if (validPatternBank(loadBank())) {
+                selectedPatternBank_ = loadBank();
+                video_.legacyWritePage().selectedBank = selectedPatternBank_;
+                writeVariable(state,"PM2_PTBK_BANK",selectedPatternBank_);
+            }
+            writeVariable(state, "PM2_PICTUER_NUM", 0);
+            resetAnimeWorkingFrame(loadBank());
             anime_.active = true;
             break;
         }
@@ -1129,17 +1215,17 @@ void Pc98ScriptSession::registerNativesEffects() {
             anime_.active = true;
             break;
         }
-        case 6: { // append animation-pattern PT1 to bank 0
+        case 6: { // PT_PATTERN_LDA uses the resident LOADPAT_BANKNUM
             const auto name = resource();
-            if (name.empty() || !loadAnimePattern(state, 0, name, true)) {
+            if (!loadAnimePattern(state, loadBank(), name, true)) {
                 throw Error("WWANIME pattern add-load failed");
             }
             anime_.active = true;
             break;
         }
-        case 7: { // ordinary APUT: CX=x, DX=y, SI=record in bank 0
+        case 7: { // ordinary APUT uses resident LOADPAT_BANKNUM
             IndexedAnimeAraRasterCache workPage(video_, anime_);
-            if (!blitAnimePattern(state, 0, state.cx, state.dx, state.si)) {
+            if (!blitAnimePattern(state, loadBank(), state.cx, state.dx, state.si)) {
                 throw Error("WWANIME pattern put failed");
             }
             anime_.active = true;
@@ -1154,6 +1240,9 @@ void Pc98ScriptSession::registerNativesEffects() {
             // KS2TBL #6 is TEXTBUF[32800..TEXT_END], not PARTBUF.
             // C1PATCLR precedes C1PATGTA: replacing this capture must not
             // allocate beside its old contents or compete with other banks.
+            selectedPatternBank_ = 6;
+            video_.legacyWritePage().selectedBank = 6;
+            writeVariable(state,"PM2_PTBK_BANK",6);
             auto& bank = patternBanks_[6];
             const auto generation = bank.generation ==
                 std::numeric_limits<std::uint64_t>::max() ? 1U : bank.generation + 1U;
@@ -1206,36 +1295,16 @@ void Pc98ScriptSession::registerNativesEffects() {
             anime_.active = true;
             break;
         }
-        case 9: { // BACK_LOAD bank 6 to the source window restore coordinate
-            const auto* bank = findPatternBank(6);
-            const auto recordNumber = readVariable(state, "PM2_ANIME_BANK6_RECORD");
-            if (bank == nullptr || recordNumber < 0 ||
-                static_cast<std::size_t>(recordNumber) >= bank->records.size()) {
-                throw Error("WWANIME bank 6 restore record is unavailable");
-            }
-            const auto& ref = bank->records[static_cast<std::size_t>(recordNumber)];
-            if (ref.fileIndex >= bank->files.size() ||
-                ref.partIndex >= bank->files[ref.fileIndex].parts.size()) {
-                throw Error("WWANIME bank 6 restore part is unavailable");
-            }
-            const auto& part = bank->files[ref.fileIndex].parts[ref.partIndex];
-            RetailFaceState restore;
-            restore.active = true;
-            // WIDBAKXP/WIDBAKYP are updated by ANIME_WID_OPEN_LOC.
-            restore.destinationXBytes = anime_.xBytes - 1;
-            restore.destinationY = anime_.y - 8;
-            restore.width = part.widthBytes * 8;
-            restore.height = part.height;
-            restore.indexedPixels.resize(static_cast<std::size_t>(restore.width) * restore.height);
-            restore.alpha.assign(restore.indexedPixels.size(), 255U);
-            for (int y = 0; y < restore.height; ++y) {
-                for (int x = 0; x < restore.width; ++x) {
-                    const auto pixel = pt1ImagePixelAt(part, static_cast<std::size_t>(x), static_cast<std::size_t>(y));
-                    if (!pixel) throw Error("WWANIME bank 6 restore pixels are malformed");
-                    restore.indexedPixels[static_cast<std::size_t>(y) * restore.width + x] = *pixel;
-                }
-            }
-            (void)Pc98VideoWid::drawFace(video_.legacyWritePage(), restore);
+        case 9: { // ANIME_WID_CLOSE_BANK6 -> C1PATBNK(6), C1PATPTX(NUM)
+            selectedPatternBank_ = 6;
+            video_.legacyWritePage().selectedBank = 6;
+            writeVariable(state,"PM2_PTBK_BANK",6);
+            auto draw = state;
+            draw.ax = anime_.xBytes - 1;
+            draw.bx = anime_.y - 8;
+            draw.cx = static_cast<std::uint16_t>(readVariable(state,"PM2_PICTUER_NUM"));
+            // An absent record returns internally; do not substitute zero.
+            blitPattern(draw,false,false,0);
             anime_.active = false;
             anime_.lastPatternRecord = -1;
             std::fill(anime_.presentedPixels.begin(), anime_.presentedPixels.end(), 0U);
@@ -1249,7 +1318,7 @@ void Pc98ScriptSession::registerNativesEffects() {
             // default geometry here would destroy that explicit origin.
             const auto width = state.si;
             const auto height = state.di;
-            if (state.cx < 0 || state.dx < 0 || width <= 0 || height <= 0 ||
+            if (state.cx < 0 || state.dx < 0 || width < 0 || height < 0 ||
                 state.cx + width > 80 || state.dx + height > 400) {
                 throw Error("WWANIME crop rectangle is outside private VRAM");
             }
@@ -1263,20 +1332,24 @@ void Pc98ScriptSession::registerNativesEffects() {
             const auto name = resource();
             const auto bank = state.cx;
             // BK_PICLOAD loads a pattern bank only; keep PUTBG and origin.
-            if (name.empty() || !loadAnimePattern(state, bank, name, false)) {
+            setLoadBank(bank);
+            const bool loaded = loadAnimePattern(state, bank, name, false);
+            setLoadBank(0);
+            if (!loaded) {
                 throw Error("WWANIME bank picture load failed");
             }
-            anime_.bank = bank;
             anime_.active = true;
             break;
         }
         case 12: { // bank-selected animation pattern add-load
             const auto name = resource();
             const auto bank = state.cx;
-            if (name.empty() || !loadAnimePattern(state, bank, name, true)) {
+            setLoadBank(bank);
+            const bool loaded = loadAnimePattern(state, bank, name, true);
+            setLoadBank(0);
+            if (!loaded) {
                 throw Error("WWANIME bank pattern load failed");
             }
-            anime_.bank = bank;
             anime_.active = true;
             break;
         }
@@ -1287,8 +1360,10 @@ void Pc98ScriptSession::registerNativesEffects() {
             // from blitAnimePattern, but do not turn this source return into a
             // fatal script fault; retail flows can request a stale face-bank
             // record before their next ANM_PTN_LOAD_NABE refresh.
-            if (!blitAnimePattern(state, state.cx, state.dx, state.si,
-                                  state.di) &&
+            setLoadBank(state.cx);
+            const bool drawn = blitAnimePattern(state, state.cx, state.dx, state.si, state.di);
+            setLoadBank(0);
+            if (!drawn &&
                 readStringVariable(state, "PM2_PT_LAST_ERROR_TEXT") !=
                     "WWANIME pattern record is outside bank") {
                 throw Error("WWANIME bank pattern put failed");
@@ -1321,8 +1396,10 @@ void Pc98ScriptSession::registerNativesEffects() {
         case 17: // type, 0,0,0, present/copy modifier
         {
             IndexedAnimeAraRasterCache workPage(video_, anime_);
-            if (!blitAnimePattern(state, state.cx, state.dx,
-                                  state.si, state.di, true)) {
+            setLoadBank(state.cx);
+            const bool drawn = blitAnimePattern(state, state.cx, state.dx, state.si, state.di, true);
+            setLoadBank(0);
+            if (!drawn) {
                 throw Error("WWANIME bank offset masked put failed");
             }
             anime_.active = true;

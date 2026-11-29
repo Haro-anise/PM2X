@@ -1490,7 +1490,7 @@ void Pc98ScriptSession::registerNativesEditor() {
                     state.bx = 0;
                     break;
                 case 2: { // DSKTOOL_OPEN: WIDAREA_BACK before side height update
-                    patternDrawTargetVirtual_=false;diskBank(0);clearPattern(state);int record=-1;
+                    patternDrawTarget_=false;diskBank(0);clearPattern(state);int record=-1;
                     const int sideBackup=readVariable(state,"PM2_DISK_SIDE_BACKUP_HEIGHT");
                     if(!captureWindowBankRect(state,0,1,146,45,251,record)||!captureWindowBankRect(state,0,47,146,16,sideBackup>0?sideBackup:67,record))throw Error("WIDDATSL WIDAREA_BACK failed");
                     writeVariable(state,"PM2_DISK_SIDE_BACKUP_HEIGHT",readVariable(state,"PM2_DISK_SIDE_LINES")*20+29);
@@ -1501,7 +1501,7 @@ void Pc98ScriptSession::registerNativesEditor() {
                     break;
                 }
                 case 3: // DSKTOOL_CLOSE
-                    patternDrawTargetVirtual_=false;diskBank(0);putLiveBackupSlot(state,0,0);putLiveBackupSlot(state,0,1);
+                    patternDrawTarget_=false;diskBank(0);putLiveBackupSlot(state,0,0);putLiveBackupSlot(state,0,1);
                     writeVariable(state, "PM2_DISK_OPEN", 0);
                     writeVariable(state,"PM2_DISK_CURSOR_SELECTION",-1);
                     state.bx = 0;
@@ -1695,15 +1695,18 @@ void Pc98ScriptSession::registerNativesEditor() {
                 writeVariable(state, "PM2_TIMER1_REMAINING", 0);
                 writeVariable(state, "PM2_TIMER1_ACTIVE", 0);
             }
-            writeVariable(state, "PM2_TIMER1_CHECKS",
-                          readVariable(state, "PM2_TIMER1_CHECKS") + 1);
+            if (!returnedForInput)
+                writeVariable(state, "PM2_TIMER1_CHECKS",
+                              readVariable(state, "PM2_TIMER1_CHECKS") + 1);
             writeVariable(state, "PM2_PARC_TIMER_KEY_POLL_COUNT",
                           readVariable(state, "PM2_PARC_TIMER_KEY_POLL_COUNT") + 1);
             break;
         }
-        case 5: // sound-board probe
+        case 5: // M_SOUNDBORD_CHECK writes both resident flags before REG_AX/BX.
             state.ax = sourceAudioCapabilities_.fmReady ? 1 : 0;
             state.bx = sourceAudioCapabilities_.midiReady() ? 1 : 0;
+            writeVariable(state, "FLAG_FM_BORD", state.ax);
+            writeVariable(state, "FLAG_MIDI_BORD", state.bx);
             break;
         case 6: // EMS probe
             state.ax = 0;

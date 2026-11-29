@@ -359,9 +359,9 @@ bool layoutPc98TalkerText(std::string_view shiftJis, int maxByteColumns,
                 const bool narrowPunctuation = token.sourceByteCount == 2U &&
                     token.sourceByte0 == 0x81U &&
                     (token.sourceByte1 == 0x44U || token.sourceByte1 == 0x43U);
-                if (column <= maxByteColumns && closeQuote) {
+                if (column < maxByteColumns && closeQuote) {
                     --column;
-                } else if (column <= maxByteColumns && narrowPunctuation) {
+                } else if (column < maxByteColumns && narrowPunctuation) {
                     // The original draws these punctuation glyphs even when
                     // their second byte-column extends past MAX_CLM.
                 } else {

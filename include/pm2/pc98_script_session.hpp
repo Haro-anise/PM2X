@@ -886,7 +886,7 @@ private:
     void rasterizeTextLine(PmBasicAbiState& state, int type,
                            std::string_view line, bool advanceLine = true);
     void drawTextWindowFrame(PmBasicAbiState& state, int type);
-    void drawTextFaceFrame(PmBasicAbiState& state, int type);
+    void drawTextFaceFrame(PmBasicAbiState& state, int type, int standaloneFrame = 0);
     void clearPattern(PmBasicAbiState& state);
     void blitPattern(PmBasicAbiState& state, bool masked = false,
                      bool offsetDestination = false,
@@ -920,7 +920,7 @@ private:
                           std::int32_t destinationY = 107);
     bool paintSourceProfileFields(PmBasicAbiState& state,
                                   std::int32_t& paintedParts);
-    bool composeRoomPicture(PmBasicAbiState& state, std::int32_t picture);
+    bool composeRoomPicture(PmBasicAbiState& state, std::int32_t picture, bool overlap = false);
     bool ensureMushaDirectionBank(PmBasicAbiState& state);
     bool openMushaDirectionPanel(PmBasicAbiState& state);
     bool closeMushaDirectionPanel(PmBasicAbiState& state);
@@ -930,13 +930,12 @@ private:
     bool loadEventSurface(PmBasicAbiState& state, std::string_view resource);
     bool captureAnimeSmallWindowBackup();
     void restoreAnimeWindowBackup();
-    bool loadAnimeBackground(PmBasicAbiState& state, std::string_view resource);
     bool loadAnimePattern(PmBasicAbiState& state, std::int32_t bank,
                           std::string_view resource, bool append);
     bool blitAnimePattern(PmBasicAbiState& state, std::int32_t bank,
                           std::int32_t xBytes, std::int32_t y,
                           std::int32_t record, bool offsetByRecordOrigin = false);
-    void resetAnimeWorkingFrame();
+    void resetAnimeWorkingFrame(std::int32_t bankNumber);
     void presentAnimeCrop();
     void copyAnimeWorkingRect(std::int32_t sourceXBytes, std::int32_t sourceY,
                               std::int32_t destinationXBytes,
@@ -1024,6 +1023,7 @@ private:
     std::map<std::int32_t, PatternBank> patternBanks_;
     Pc98VideoState video_;
     RetailBackgroundState virtualBackground_;
+    RetailBackgroundState girlBedBackground_; // ARA003 raster cache
     RetailFaceState face_;
     RetailGirlState girl_;
     RetailEventState event_;
@@ -1045,7 +1045,7 @@ private:
     std::vector<GraphBarBacking> graphFrameBackings_;
     std::array<std::array<std::uint8_t, 16>, 4> tournamentElementAttributes_{};
     RetailPaletteState palette_;
-    bool patternDrawTargetVirtual_{};
+    int patternDrawTarget_{}; // SSGR: 0=ARAVRM, 1=ARA001, 3=ARA003
     std::int32_t selectedPatternBank_{};
     std::int32_t ptmdOverlapMode_{};
     std::string hostWaitResumeNative_;

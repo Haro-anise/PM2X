@@ -916,6 +916,14 @@ void registerPc98CoreSourceGlobals(PmBasicGuestMemory& memory) {
     addArray(address, "SCH_STARTDAY", 3);
     addArray(address, "SCH_ENDDAY", 3);
     addSeries(address, {"SCH_COUNT", "SCH_NOW", "SCH_SYUKAKUSAI"});
+    // PARAMETR.ASM 1210..1216: consecutive WORD arrays. BBCOMPIL
+    // doubles the index without checking the array extent. In particular
+    // RUNNING's index 3 reads the first WORD of the next declaration.
+    // Keep aliases limited to the verified immediately adjacent symbols.
+    memory.registerWordsTailAlias("SCHED_SECTION", "SCHED_WORKS", 3);
+    memory.registerWordsTailAlias("SCHED_WORKS", "SCH_STARTDAY", 3);
+    memory.registerWordsTailAlias("SCH_STARTDAY", "SCH_ENDDAY", 3);
+    memory.registerWordsTailAlias("SCH_ENDDAY", "SCH_COUNT", 1);
 
     address = 0x3800;
     addArray(address, "ENDNM", 20);

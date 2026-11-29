@@ -177,29 +177,12 @@ void drawTournamentSegment(RetailBackgroundState& target,
     }
 }
 
-void drawTournamentEntryFrame(RetailBackgroundState& target,
-                              const Pc98VisualCatalog* visuals,
-                              Pc98GraphByteScanlineAnchor origin) {
-    // WID_FLAME_TOUR_NAME delegates to BASE_FLAME / WID_GAWA_1T.
-    Pc98VideoFrameAssets assets;
-    if (visuals != nullptr) {
-        for (std::size_t i = 0; i < assets.thinCorners.size(); ++i)
-            assets.thinCorners[i] = visuals->thinFrameCorner(i);
-    }
-    (void)Pc98VideoWid::drawGawaFrame(target,
-        {origin.xBytes, origin.yScanline,
-         Pc98TournamentLayout::entryBoxWidthBytes,
-         Pc98TournamentLayout::entryBoxHeightScanlines},
-        false, assets, false);
-}
-
 void drawTournamentEntryName(RetailBackgroundState& target,
                              const RetailTournamentState& tournament,
                              int entryNumber, const Pc98GlyphAtlas* atlas,
-                             const Pc98VisualCatalog* visuals,
+                             const Pc98VisualCatalog* /*visuals*/,
                              std::string& diagnostic) {
     const auto origin = Pc98TournamentLayout::entryBoxOrigin(entryNumber);
-    drawTournamentEntryFrame(target, visuals, origin);
     const auto nameIndex = static_cast<std::size_t>(entryNumber - 1);
     const auto textX = origin.xBytes +
                        Pc98TournamentLayout::entryNameOffset.xBytes;
@@ -469,12 +452,12 @@ std::size_t Pc98VideoGraph::rasterizeIcon(
 }
 
 std::size_t Pc98VideoGraph::rasterizeTournament(
-    RetailBackgroundState& target, const RetailTournamentState& tournament,
+    RetailBackgroundState& target, const RetailTournamentState& /*tournament*/,
     const std::array<std::array<std::uint8_t, 16>, 4>& attributes,
     const Pc98GlyphAtlas* /*atlas*/, const Pc98VisualCatalog* /*visuals*/,
     std::string_view sourceScript, std::size_t sourceLine,
     std::string& /*diagnostic*/) {
-    if (!tournament.active || !validTarget(target)) return 0U;
+    if (!validTarget(target)) return 0U;
     std::size_t touched = 0U;
     const auto before = target.indexedPixels;
     // ELE_ALL_PLOT draws all OFF elements across all levels first, then

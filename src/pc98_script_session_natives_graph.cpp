@@ -250,6 +250,46 @@ void Pc98ScriptSession::registerNativesGraph() {
                           valueDrawn ? 1 : 0);
         return valueDrawn;
     };
+    // WIDGRAP::VRAM_ASSIGN -> PT_VRAM_ID_ALL_ASSIGN. GR_F(1) does
+    // not enter this routine; only the drawing selectors do.
+    const auto assignGraphVram = [this](PmBasicAbiState& state) {
+        patternDrawTarget_ = false;
+        writeVariable(state, "PM2_PIC_DRAW_TARGET", 0);
+        writeVariable(state, "PM2_PIC_COPY_DEST_VIRTUAL", 0);
+    };
+    // BASE_FLAME -> WID_GAWA_1T -> WID_KAZA2N -> PT_FRM_KAZARI.
+    // Use live calendar bank records rather than independent decoded corners.
+    const auto drawGraphBaseFrame = [this](PmBasicAbiState& state,
+                                          int x, int y, int width, int height) {
+        auto& page = video_.legacyWritePage();
+        const auto painted = Pc98VideoWid::drawGawaFrame(
+            page, {x, y, width, height}, false, {}, false);
+        auto draw = state;
+        patternDrawTarget_ = false;
+        writeVariable(state, "PM2_PIC_DRAW_TARGET", 0);
+        selectedPatternBank_ = 15;
+        const auto* bank = findPatternBank(15);
+        if (!bank && provider_.resources().has("FXKAZA.PT1")) {
+            (void)ensureRpgCalendarBank(draw);
+            bank = findPatternBank(15);
+        }
+        if (bank && bank->records.size() == 61 &&
+            bank->records[60].fileIndex < bank->resources.size() &&
+            bank->resources[bank->records[60].fileIndex] == "FXUNIT.PT1" &&
+            provider_.resources().has("FXKAZA.PT1"))
+            (void)loadGeneratedPattern(draw, "FXKAZA.PT1", true);
+        selectedPatternBank_ = 15;
+        page.selectedBank = 15;
+        writeVariable(state, "PM2_PTBK_BANK", 15);
+        const std::array<int,4> cx{x,x+width-2,x+width-2,x};
+        const std::array<int,4> cy{y,y,y+height-5,y+height-5};
+        for (int i=0; i<4; ++i) {
+            draw.ax=cx[i]; draw.bx=cy[i]; draw.cx=69+i;
+            writeVariable(state,"PM2_PICTUER_NUM",draw.cx);
+            blitPattern(draw,false,false,0);
+        }
+        return painted;
+    };
     const auto captureGraphFrame = [this](PmBasicAbiState& state,
                                            int xBytes, int y,
                                            int widthBytes, int height) {
@@ -271,20 +311,21 @@ void Pc98ScriptSession::registerNativesGraph() {
                                        int y, int value) {
         auto& page = video_.legacyWritePage();
         const auto bankBefore = selectedPatternBank_;
-        const auto virtualBefore = patternDrawTargetVirtual_;
+        const auto virtualBefore = patternDrawTarget_;
         auto scratch = state;
         const bool ready = ensureRpgCalendarBank(scratch);
         if (ready) {
             (void)Pc98VideoWid::clearText(page,
                 {Pc98ByteX{static_cast<unsigned>(xBytes)},
                  static_cast<unsigned>(y), 7, 16}, 1);
-            patternDrawTargetVirtual_ = false;
+            patternDrawTarget_ = false;
             const auto digits = std::to_string(static_cast<std::uint16_t>(value));
             const int start = xBytes + 5 - static_cast<int>(digits.size());
             const auto put = [&](int x, int record) {
                 scratch.ax = x;
                 scratch.bx = y;
                 scratch.cx = record;
+                writeVariable(state,"PM2_PICTUER_NUM",record);
                 blitPattern(scratch, false, false, 0);
             };
             // PT_GRP_GOLD uses five FXNUM positions and FXUNIT record 60.
@@ -292,12 +333,13 @@ void Pc98ScriptSession::registerNativesGraph() {
                 put(start + static_cast<int>(i), 30 + digits[i] - '0');
             put(xBytes + 5, 60);
         }
-        patternDrawTargetVirtual_ = virtualBefore;
+        patternDrawTarget_ = virtualBefore;
         selectedPatternBank_ = bankBefore;
         page.selectedBank = bankBefore;
         writeVariable(state, "PM2_PTBK_BANK", bankBefore);
     };
     const auto snapshotGraph = [this, captureGraphFrame, drawGraphField, drawGoldAmount,
+                                assignGraphVram, drawGraphBaseFrame,
                                 rasterizeGraphRecordText](
                                       PmBasicAbiState& state,
                                       std::int32_t kind,
@@ -305,6 +347,7 @@ void Pc98ScriptSession::registerNativesGraph() {
                                       std::int32_t handle,
                                       std::int32_t fixedCount = -1,
                                       bool drawOuterFrame = true) {
+        assignGraphVram(state);
         if (handle < 1 || handle > 32) {
             throw Error("graph handle is outside 1..32");
         }
@@ -351,19 +394,12 @@ void Pc98ScriptSession::registerNativesGraph() {
             std::size_t painted = 0;
             if (kind == 1 || kind == 7) {
                 if (windowType >= 1 && windowType <= 5)
-                    painted = Pc98VideoGraph::rasterizeGenericFrame(
-                        page, x, y, count, pc98VisualCatalog_.get(),
-                        state.sourceScript, state.sourceLine);
+                    painted = drawGraphBaseFrame(state, x, y, width, height);
             } else if (kind == 11) {
                 painted = Pc98VideoWid::drawGawaFrame(
                     page, {x, y, width, height}, false, {}, false, {0, 14, 3, 4});
             } else {
-                Pc98VideoFrameAssets assets;
-                if (pc98VisualCatalog_ != nullptr)
-                    for (std::size_t i = 0; i < assets.thinCorners.size(); ++i)
-                        assets.thinCorners[i] = pc98VisualCatalog_->thinFrameCorner(i);
-                painted = Pc98VideoWid::drawGawaFrame(
-                    page, {x, y, width, height}, false, assets, false);
+                painted = drawGraphBaseFrame(state, x, y, width, height);
             }
             writeVariable(state, graphKey("FRAME_SOURCE_RASTERIZED", handle),
                           painted != 0 ? 1 : 0);
@@ -467,9 +503,10 @@ void Pc98ScriptSession::registerNativesGraph() {
             }
         }
     };
-    const auto updateGraph = [this, clampGraphHandle, drawGoldAmount,
+    const auto updateGraph = [this, clampGraphHandle, drawGoldAmount, assignGraphVram,
                               rasterizeGraphRecordText](
                                  PmBasicAbiState& state, int kind) {
+        assignGraphVram(state);
         const int handle = clampGraphHandle(state, state.ax);
         const int row = static_cast<std::uint16_t>(state.bx);
         if (row >= 64) throw Error("graph update record exceeds the drawing range");
@@ -590,10 +627,16 @@ void Pc98ScriptSession::registerNativesGraph() {
         writeVariable(state, "PM2_GR_FACE_FRAME_RASTERIZED", 0);
         writeStringVariable(state, "PM2_GR_FACE_FRAME_RESOURCE", "FRM01.PT1");
 
-        if (loadGeneratedPattern(state, "FRM01.PT1", false)) {
+        if (state.callOrigin == PmBasicAbiCallOrigin::Source && state.writeStringVariable)
+            state.writeStringVariable("__PM2_VALSTR", asm98::decimalBufferWrites(
+                1, asm98::DecimalBufferMode::Raw));
+        writeVariable(state, "PM2_PICTUER_NUM", 0);
+        clearPattern(state);
+        if (loadGeneratedPattern(state, "FRM01.PT1", true)) {
             state.ax = frameXBytes;
             state.bx = frameY;
             state.cx = 0; // PT_MINI_FRAME draws record 0 at WID_XFB/WID_YFB.
+            writeVariable(state,"PM2_PICTUER_NUM",0);
             blitPattern(state, false, false, 0);
             if (readVariable(state, "PM2_PT_LAST_ERROR") == 0) {
                 writeVariable(state, "PM2_GR_FACE_FRAME_RASTERIZED", 1);
@@ -603,87 +646,28 @@ void Pc98ScriptSession::registerNativesGraph() {
         const auto destinationXBytes = frameXBytes + kFaceImageXOffsetBytes;
         const auto destinationY = frameY + kFaceImageYOffsetScanlines;
         const auto resource = resolvePatternFilename(name);
-        if (resource.empty()) {
-            writeVariable(state, "PM2_GR_FACE_LOADED", 0);
-            writeStringVariable(state, "PM2_GR_LAST_RESOURCE", {});
-            return false;
-        }
+        // PT_FACE selects the bank again and clears the frame records before
+        // loading the face, even when that load fails.
+        clearPattern(state);
+        writeVariable(state, "PM2_PICTUER_NUM", 0);
         try {
-            // PICTUER.ASM PT_FACE / PT_FACE_GIRL use C1PATLDA in BNK_FACE
-            // before putting record 0. Retain that bank side effect while
-            // rasterizing the same decoded pixels directly into native VRAM.
+            if (resource.empty() || !loadGeneratedPattern(state, resource, true))
+                throw Error("graph face PT1 load failed: " + resource + ": " +
+                            readStringVariable(state, "PM2_PT_LAST_ERROR_TEXT"));
             state.ax = destinationXBytes;
             state.bx = destinationY;
             state.cx = 0;
-            if (!loadGeneratedPattern(state, resource, true)) {
-                throw Error("graph face PT1 load failed: " + resource + ": " +
-                            readStringVariable(state, "PM2_PT_LAST_ERROR_TEXT"));
-            }
-            const auto bytes = provider_.resources().read(resource);
-            const auto decoded = ClassicPt1Decoder::decode(bytes, resource);
-            if (decoded.parts.empty()) {
-                throw Error("graph face PT1 has no parts: " + resource);
-            }
-            const auto& part = decoded.parts.front();
-            if (part.attribute != Pt1Attribute::Compressed &&
-                part.attribute != Pt1Attribute::Uncompressed) {
-                throw Error("graph face record 0 is not drawable: " + resource);
-            }
-            const int width = static_cast<int>(part.widthBytes) * 8;
-            const int height = static_cast<int>(part.height);
-            if (width <= 0 || height <= 0 || !pt1ImagePixelAt(part, 0U, 0U)) {
-                throw Error("graph face record 0 source planes are invalid: " + resource);
-            }
-            const auto destination = toGraphPixelPoint(
-                {destinationXBytes, destinationY});
-            if (!destination) {
-                throw Error("graph face destination exceeds pixel coordinate range");
-            }
-            auto& target = video_.legacyWritePage();
-            if (target.width <= 0 || target.height <= 0 ||
-                target.indexedPixels.size() !=
-                    static_cast<std::size_t>(target.width) *
-                        static_cast<std::size_t>(target.height) ||
-                target.alpha.size() != target.indexedPixels.size()) {
-                throw Error("graph face destination page is incomplete");
-            }
-            std::size_t changed = 0;
-            for (int row = 0; row < height; ++row) {
-                const auto targetY = static_cast<std::int64_t>(
-                    destination->yScanline) + row;
-                if (targetY < 0 || targetY >= target.height) {
-                    continue;
-                }
-                for (int column = 0; column < width; ++column) {
-                    const auto targetX = static_cast<std::int64_t>(
-                        destination->xPixels) + column;
-                    if (targetX < 0 || targetX >= target.width) {
-                        continue;
-                    }
-                    const auto targetIndex = static_cast<std::size_t>(targetY) *
-                                                 static_cast<std::size_t>(target.width) +
-                                             static_cast<std::size_t>(targetX);
-                    const auto pixel = pt1ImagePixelAt(
-                        part, static_cast<std::size_t>(column),
-                        static_cast<std::size_t>(row));
-                    if (!pixel) throw Error("graph face record 0 source read failed: " + resource);
-                    target.indexedPixels[targetIndex] = static_cast<std::uint8_t>(
-                        *pixel);
-                    target.alpha[targetIndex] = 255U;
-                    ++changed;
-                }
-            }
-            target.active = target.active || changed != 0U;
-            target.sourceScript = state.sourceScript;
-            target.sourceLine = state.sourceLine;
-            writeVariable(state, "PM2_GR_FACE_LOADED", changed != 0U ? 1 : 0);
+            blitPattern(state, false, false, 0);
+            if (readVariable(state, "PM2_PT_LAST_ERROR") != 0)
+                throw Error(readStringVariable(state, "PM2_PT_LAST_ERROR_TEXT"));
+            const auto changed = readVariable(state, "PM2_PT_PIXEL_COUNT");
+            writeVariable(state, "PM2_GR_FACE_LOADED", changed != 0 ? 1 : 0);
             writeVariable(state, "PM2_GR_FACE_X", destinationXBytes);
             writeVariable(state, "PM2_GR_FACE_Y", destinationY);
-            writeVariable(state, "PM2_GR_FACE_PIXEL_COUNT",
-                          static_cast<std::int32_t>(changed));
+            writeVariable(state, "PM2_GR_FACE_PIXEL_COUNT", changed);
             writeStringVariable(state, "PM2_GR_LAST_RESOURCE", resource);
             writeStringVariable(state, "PM2_GR_FACE_LAST_ERROR", {});
-            return changed != 0U;
+            return changed != 0;
         } catch (const std::exception& error) {
             writeVariable(state, "PM2_GR_FACE_LOADED", 0);
             writeVariable(state, "PM2_GR_FACE_PIXEL_COUNT", 0);
@@ -731,21 +715,25 @@ void Pc98ScriptSession::registerNativesGraph() {
     });
     nativeApi_.registerFunction("GR_CLOSE", [this](PmBasicAbiState& state) {
         // KOSO4/WIDGRAP.ASM WIDGRAPCLOSE -> BACK_LOAD restores the source
-        // frame rectangles LAST-IN-FIRST-OUT. Restore the exact indexed and
-        // alpha pixels on the CURRENT write page: C1PATPUT loads the saved
-        // rectangle coordinates but no saved page selector. The display/write
-        // selections must remain unchanged.
+        // frame rectangles LAST-IN-FIRST-OUT. BACK_LOAD calls C1PATPUT
+        // without VRAM_ASSIGN; use the current SSGR destination (ARA001 if
+        // PIC(11) intervened, otherwise the current hardware write page).
+        // Neither saved coordinates nor the display/write page are changed.
         if (readVariable(state, "PM2_GR_BACKUP_ACTIVE") != 0) {
             const int bank = readVariable(state, "PM2_GR_BACKUP_BANK");
             selectedPatternBank_ = bank;
             video_.legacyWritePage().selectedBank = bank;
-            for (int slot = readVariable(state, "PM2_GR_BACKUP_COUNT") - 1; slot >= 0; --slot)
-                putLiveBackupSlot(state, bank, slot);
+            auto draw = state;
+            for (int slot = readVariable(state, "PM2_GR_BACKUP_COUNT") - 1; slot >= 0; --slot) {
+                draw.ax = 0; draw.bx = 0; draw.cx = slot;
+                blitPattern(draw, false, true, 0); // C1PATPUT uses the stored origin
+            }
             selectedPatternBank_ = 0;
             video_.legacyWritePage().selectedBank = 0;
             writeVariable(state, "PM2_PTBK_BANK", 0);
             graphFrameBackings_.clear();
-            writeVariable(state, "PM2_GR_BACKUP_COUNT", 0);
+            // WIDGRAPCLOSE clears FLAG_BACKUP, not BACK_COUNT. The next
+            // WIDGRAPOPEN/OPEN2 resets the count and clears its bank.
             writeVariable(state, "PM2_GR_BACKUP_ACTIVE", 0);
         }
         writeVariable(state, "PM2_GR_OPEN", 0);
@@ -765,7 +753,7 @@ void Pc98ScriptSession::registerNativesGraph() {
     });
     nativeApi_.registerFunction("GR_F",
         [this, snapshotGraph, assignGraphHandle, blitGraphFace, beginGraphBackup,
-         captureGraphFrame](PmBasicAbiState& state) {
+         captureGraphFrame, assignGraphVram, drawGraphBaseFrame](PmBasicAbiState& state) {
             // BBCTOOL3 GR_F compares AL; unmatched selectors return with
             // no write to the PM-BASIC register bank.
             const auto function = static_cast<std::uint8_t>(state.ax);
@@ -779,6 +767,7 @@ void Pc98ScriptSession::registerNativesGraph() {
                     ? readStringVariable(state, "SI") : state.stringArguments.front();
             };
             writeVariable(state, "PM2_GR_LAST_FUNCTION", function);
+            if (function != 1) assignGraphVram(state);
             switch (function) {
             case 1:
                 writeVariable(state, "PM2_GR_SAVE_BANK", state.bx);
@@ -832,14 +821,7 @@ void Pc98ScriptSession::registerNativesGraph() {
                     // WIDGR_NAME: BACK_SAVE -> WID_FLAME_GRAPH ->
                     // WID_FRAME_G_PNAME/GRPLOC, not the NOFRM text path.
                     captureGraphFrame(state, nameX, nameY, 24, 32);
-                    Pc98VideoFrameAssets assets;
-                    if (pc98VisualCatalog_ != nullptr)
-                        for (std::size_t i = 0; i < assets.thinCorners.size(); ++i)
-                            assets.thinCorners[i] =
-                                pc98VisualCatalog_->thinFrameCorner(i);
-                    (void)Pc98VideoWid::drawGawaFrame(
-                        video_.legacyWritePage(), {nameX, nameY, 24, 32},
-                        false, assets, false);
+                    (void)drawGraphBaseFrame(state, nameX, nameY, 24, 32);
                     raster = drawName(nameX + 1, nameY + 8, 15);
                 } else {
                     // WIDGR_NAME_NOFRM draws two black shadow passes,
@@ -859,10 +841,19 @@ void Pc98ScriptSession::registerNativesGraph() {
             }
             case 4: {
                 const auto expression = state.bx;
-                // PT_FACE_GIRL_FLNM uses the resident WD_GIRL_AGE (initial 10).
-                const auto age = runtime_.numericVariables().contains("PM2_WD_GIRL_AGE")
-                    ? readVariable(state, "PM2_WD_GIRL_AGE") : 10;
-                const auto resource = daughterFaceResourceName(expression, age);
+                // WIDGR_FGIRL stores WD_FACE_GIRL, then WIDFACEGIRL
+                // refreshes WD_GIRL_AGE from P_NENREI before PT_FACE_GIRL_FLNM.
+                const auto age = runtime_.numericVariables().contains("P_NENREI")
+                    ? readVariable(state, "P_NENREI") : 10;
+                writeVariable(state, "PM2_WD_FACE_GIRL", expression);
+                writeVariable(state, "PM2_WD_GIRL_AGE", age);
+                const bool young = static_cast<std::uint16_t>(age) <= 13U;
+                std::string filename = young ? "FACE10" : "FACE14";
+                const auto faceByte = static_cast<std::uint8_t>(expression + 'A');
+                if (faceByte != 0) filename.push_back(static_cast<char>(faceByte));
+                if (state.callOrigin == PmBasicAbiCallOrigin::Source && state.writeStringVariable)
+                    state.writeStringVariable(young ? "__PM2_FACE10_FILENAME" : "__PM2_FACE14_FILENAME", filename);
+                const auto resource = filename + ".PT1";
                 writeVariable(state, "PM2_GR_FACE_EXPRESSION", expression);
                 (void)blitGraphFace(state, resource,
                                     readVariable(state, "IGRP_X"),
@@ -985,7 +976,7 @@ void Pc98ScriptSession::registerNativesGraph() {
         if (function == 6) state.ax = returned;
     });
 
-    nativeApi_.registerFunction("WWTOUR", [this](PmBasicAbiState& state) {
+    nativeApi_.registerFunction("WWTOUR", [this, drawGraphBaseFrame](PmBasicAbiState& state) {
         const auto function = static_cast<std::uint16_t>(state.ax);
         // WIDTOUR: DEC AX; unsigned jump table bounds check, RET.
         if (function < 1 || function > 13) {
@@ -1009,8 +1000,9 @@ void Pc98ScriptSession::registerNativesGraph() {
         };
         const auto setBracketElement = [&setElementAttribute](int round, int group,
                                                                int winnerSide) {
-            if (round < 1 || round > 4 || group < 1 || winnerSide < 1 ||
-                winnerSide > 3) return;
+            if (round < 1 || round > 4 || group < 1) return;
+            // ELE_SET falls through to KOH victory for any state other than 2/3.
+            if (winnerSide != 2 && winnerSide != 3) winnerSide = 1;
             const int firstElement = (group - 1) * 2 + 1;
             if (winnerSide == 3) {
                 setElementAttribute(round, firstElement, 1U);
@@ -1125,7 +1117,7 @@ void Pc98ScriptSession::registerNativesGraph() {
             const auto groupCount = 8 >> (round - 1);
             tournament_.round = round;
             tournament_.groupCount = groupCount;
-            tournament_.currentGroup = groupCount > 0 ? 1 : 0;
+            tournament_.currentGroup = groupCount + 1; // TOURNAMENT_SETUP increments TOUR_LINK after every pair
             tournament_.lastResultSide = 3;
             if (round == 1) {
                 for (int group = 0; group < groupCount; ++group) {
@@ -1274,8 +1266,14 @@ void Pc98ScriptSession::registerNativesGraph() {
             }
             drewFullBracket = true;
             break;
-        case 3:
-            sourcePixels = Pc98VideoGraph::rasterizeTournamentEntryName(
+        case 3: {
+            // ENTRY_NAME_BOX -> WID_FLAME_TOUR_NAME -> BASE_FLAME.
+            // The normal corner painter selects resident bank 15, NUM=72.
+            const auto origin = Pc98TournamentLayout::entryBoxOrigin(state.bx);
+            sourcePixels = drawGraphBaseFrame(state, origin.xBytes, origin.yScanline,
+                Pc98TournamentLayout::entryBoxWidthBytes,
+                Pc98TournamentLayout::entryBoxHeightScanlines);
+            sourcePixels += Pc98VideoGraph::rasterizeTournamentEntryName(
                 video_.legacyWritePage(), tournament_, state.bx,
                 pc98GlyphAtlas_.get(), pc98VisualCatalog_.get(),
                 state.sourceScript, state.sourceLine, diagnostic);
@@ -1288,6 +1286,7 @@ void Pc98ScriptSession::registerNativesGraph() {
                     writeVariable(state, "PM2_TOUR_SOURCE_RASTERIZED", 0);
             }
             break;
+        }
         case 13:
             sourcePixels = Pc98VideoGraph::rasterizeTournamentDecorations(
                 video_.legacyWritePage(), state.sourceScript, state.sourceLine);
@@ -1482,8 +1481,9 @@ void Pc98ScriptSession::registerNativesGraph() {
         if (function != 4 && function != 5) {
             // WID_LOCATION -> PT_VRAM_ID_ALL_ASSIGN restores the resident
             // drawing pointers after any preceding PIC(11) virtual target.
-            patternDrawTargetVirtual_ = false;
+            patternDrawTarget_ = false;
             writeVariable(state, "PM2_PIC_DRAW_TARGET", 0);
+            writeVariable(state, "PM2_PIC_COPY_DEST_VIRTUAL", 0);
         }
         switch (function) {
         case 4: // IVENT_WID_CLOS_DLD is a source RET with no state change.

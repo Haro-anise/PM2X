@@ -59,7 +59,21 @@ void Pc98ScriptSession::registerNativesText() {
         }
         return type;
     };
-    const auto appendText = [this, currentTextWindow](PmBasicAbiState& state,
+    // TALKER accepts E0..FC independently of the physical font repertoire.
+    const auto talkerGlyphBytes = [](std::string_view text, std::size_t offset) {
+        const auto lead = static_cast<unsigned char>(text[offset]);
+        const bool doubleByte = (lead >= 0x81 && lead <= 0x9f) ||
+                                (lead >= 0xe0 && lead <= 0xfc);
+        return doubleByte && offset + 1 < text.size() ? 2U : 1U;
+    };
+    const auto talkerPunctuation = [](std::string_view glyph) {
+        if (glyph.size() != 2 || static_cast<unsigned char>(glyph[0]) != 0x81)
+            return false;
+        const auto trail = static_cast<unsigned char>(glyph[1]);
+        return trail == 0x41 || trail == 0x42 || trail == 0x43 || trail == 0x44 ||
+               trail == 0x48 || trail == 0x76;
+    };
+    const auto appendText = [this, currentTextWindow, talkerGlyphBytes, talkerPunctuation](PmBasicAbiState& state,
                                                        const std::string& text,
                                                        std::string_view nativeName) {
         if (readVariable(state, "PM2_VISUAL_CAPTURE_ACTIVE") != 0) {
@@ -68,6 +82,7 @@ void Pc98ScriptSession::registerNativesText() {
             return;
         }
         const auto type = currentTextWindow(state);
+        if (type == 4) return; // CHECK_MACHINE_SKIP on PC-98.
         const auto bufferKey = textKey("BUFFER", type);
         const auto pendingKey = textKey("PENDING", type);
         const auto timerEnabled = readVariable(state, "FLAG_TIMER1") != 0;
@@ -111,6 +126,12 @@ void Pc98ScriptSession::registerNativesText() {
             writeStringVariable(state, bufferKey, buffer + text);
             writeStringVariable(state, pendingKey, pending + text);
             addShownBytes(text.size());
+            for (std::size_t offset = 0; offset < text.size() && text[offset] != '\0';) {
+                const auto bytes = talkerGlyphBytes(text, offset);
+                const auto glyph = std::string_view(text).substr(offset, bytes);
+                writeVariable(state, "FLAG_KUTOHTEN", talkerPunctuation(glyph) ? 1 : 0);
+                offset += bytes;
+            }
             rasterizeTextLine(state, type, text, false);
             return;
         }
@@ -150,23 +171,10 @@ void Pc98ScriptSession::registerNativesText() {
         }
 
         while (static_cast<std::size_t>(offset) < stableText.size()) {
-            const auto first = static_cast<std::uint8_t>(stableText[
-                static_cast<std::size_t>(offset)]);
-            std::size_t glyphBytes = 1U;
-            if (((first >= 0x81U && first <= 0x9fU) ||
-                 (first >= 0xe0U && first <= 0xefU)) &&
-                static_cast<std::size_t>(offset) + 1U < stableText.size()) {
-                glyphBytes = 2U;
-            }
+            const auto glyphBytes = talkerGlyphBytes(stableText, static_cast<std::size_t>(offset));
             const auto glyph = std::string_view(stableText).substr(
                 static_cast<std::size_t>(offset), glyphBytes);
-            bool kutohten = false;
-            if (glyphBytes == 2U && first == 0x81U) {
-                const auto trail = static_cast<std::uint8_t>(glyph[1]);
-                kutohten = trail == 0x41U || trail == 0x42U ||
-                           trail == 0x43U || trail == 0x44U ||
-                           trail == 0x48U || trail == 0x76U;
-            }
+            const bool kutohten = talkerPunctuation(glyph);
             writeVariable(state, "FLAG_KUTOHTEN", kutohten ? 1 : 0);
             const auto ticks = static_cast<std::int32_t>(
                 kutohten
@@ -203,6 +211,7 @@ void Pc98ScriptSession::registerNativesText() {
     // this: newly reopened windows could retain stale glyphs and cursors.
     const auto clearTextInterior = [this](PmBasicAbiState& state, int type,
                                           bool recordEvent) {
+        if (type == 4) return;
         const auto clearX = readVariable(state, textKey("SCROLL_BASE_X", type));
         const auto clearY = readVariable(state, textKey("SCROLL_BASE_Y", type));
         // TEXT_STYLE_01..19 SCRL_SIZE_X/Y from original WIDTEXT.ASM.
@@ -314,6 +323,12 @@ void Pc98ScriptSession::registerNativesText() {
         if (!validTextWindow(type)) {
             throw Error("TXOPEN text-window type is outside 1..19");
         }
+        // WIDTEXT.ASM:346-351: PC-98 debug WID 4 returns before VRAM setup.
+        writeVariable(state, "PM2_TX_CURRENT", type);
+        if (type == 4) return;
+        patternDrawTarget_ = false;
+        writeVariable(state, "PM2_PIC_DRAW_TARGET", 0);
+        writeVariable(state, "PM2_PIC_COPY_DEST_VIRTUAL", 0);
         // WID_TEXT_OPEN establishes a new saved/window surface. Any prior
         // TXFACE layer is therefore no longer presented until this window
         // explicitly calls TXFACE again.
@@ -322,7 +337,6 @@ void Pc98ScriptSession::registerNativesText() {
         }
         // WID_TEXT_OPEN (WIDTEXT.ASM:346-363) captures the current VRAM;
         // it does not implicitly close/restore an earlier window.
-        writeVariable(state, "PM2_TX_CURRENT", type);
         writeVariable(state, textKey("OPEN", type), 1);
         writeVariable(state, textKey("SOURCE_RASTERIZED", type), 0);
         writeVariable(state, textKey("CLEAR_ACTIVE", type), 0);
@@ -350,6 +364,10 @@ void Pc98ScriptSession::registerNativesText() {
         // WID_TEXT_CLOSE writes WIDTEXT_TYPE before restoring the saved VRAM
         // area, so the logical current type remains the closed type.
         writeVariable(state, "PM2_TX_CURRENT", type);
+        if (type == 4) return;
+        patternDrawTarget_ = false;
+        writeVariable(state, "PM2_PIC_DRAW_TARGET", 0);
+        writeVariable(state, "PM2_PIC_COPY_DEST_VIRTUAL", 0);
         writeVariable(state, textKey("OPEN", type), 0);
         writeVariable(state, textKey("CLEAR_ACTIVE", type), 0);
         restoreTextWindowBackup(state, type);
@@ -378,10 +396,16 @@ void Pc98ScriptSession::registerNativesText() {
         const auto yKey = textKey("FACE_Y", type);
         const auto oldX = readVariable(state, xKey);
         const auto oldY = readVariable(state, yKey);
-        writeVariable(state, xKey, destinationXBytes);
-        writeVariable(state, yKey, destinationY);
+        // WID_TEXT_ONLY_FACE / WID_TEXT_ONLY_FACEGIRL (WIDTEXT 786–837):
+        // AX/BX specify the FRM01 origin, not the portrait origin.
+        // The independent face frame is unconditional, even for a text
+        // window with WINDOW_F_BAK=0 (e.g. SSEV022 WID 7).
+        writeVariable(state, xKey, destinationXBytes + 1);
+        writeVariable(state, yKey, destinationY + 8);
         bool loaded = false;
         try {
+            drawTextFaceFrame(state, type, 1);
+            publishUnitDecimalBuffer(state, 1, true);
             loaded = loadGeneratedFace(state, std::string(resource));
         } catch (...) {
             writeVariable(state, xKey, oldX);
@@ -395,13 +419,27 @@ void Pc98ScriptSession::registerNativesText() {
         return loaded;
     };
 
-    const auto loadDaughterFace = [this](PmBasicAbiState& state) {
+    const auto refreshDaughterFace = [this](PmBasicAbiState& state, int expression) {
+        // WIDFACE.ASM:44 reloads WD_GIRL_AGE from P_NENREI each call.
+        const auto age = runtime_.numericVariables().contains("P_NENREI")
+            ? readVariable(state, "P_NENREI") : 10;
+        writeVariable(state, "PM2_WD_GIRL_AGE", age);
+        const bool young = static_cast<std::uint16_t>(age) <= 13U;
+        // PT_FACE_GIRL_FLNM uses ADD AL,'A', not a range-checked enum.
+        auto filename = std::string(young ? "FACE10" : "FACE14");
+        const auto faceByte = static_cast<std::uint8_t>(expression + 'A');
+        if (faceByte != 0) filename.push_back(static_cast<char>(faceByte));
+        // PT_FACE_GIRL_FLNM patches the same literal buffer as PIC(14),
+        // but neither TXGIRL nor TXF(6) publishes REG_SI.
+        if (state.callOrigin == PmBasicAbiCallOrigin::Source && state.writeStringVariable)
+            state.writeStringVariable(young ? "__PM2_FACE10_FILENAME" : "__PM2_FACE14_FILENAME",
+                                      filename);
+        return filename + ".PT1";
+    };
+    const auto loadDaughterFace = [this, refreshDaughterFace](PmBasicAbiState& state) {
         const auto expression = state.ax;
-        // WID_TEXT_FACEGIRL -> PT_FACE_GIRL_FLNM reads WD_GIRL_AGE,
-        // not P_NENREI. WIDGIRL initializes the resident word to 10.
-        const auto age = runtime_.numericVariables().contains("PM2_WD_GIRL_AGE")
-            ? readVariable(state, "PM2_WD_GIRL_AGE") : 10;
-        const auto resource = daughterFaceResourceName(expression, age);
+        const auto resource = refreshDaughterFace(state, expression);
+        const auto age = readVariable(state, "PM2_WD_GIRL_AGE");
 
         // WID_TEXT_FACEGIRL ultimately enters the same WIDFACE/PT_FACE path as
         // TXFACE. Feed the generated resource name through that existing path
@@ -416,7 +454,7 @@ void Pc98ScriptSession::registerNativesText() {
     };
     nativeApi_.registerFunction("TXGIRL", loadDaughterFace);
     nativeApi_.registerFunction("TXGIRK", loadDaughterFace);
-    nativeApi_.registerFunction("TXF", [this, loadFaceAt](PmBasicAbiState& state) {
+    nativeApi_.registerFunction("TXF", [this, loadFaceAt, refreshDaughterFace](PmBasicAbiState& state) {
         const auto function = static_cast<std::uint8_t>(state.ax);
         // BBCTOOL3 TXF dispatches on AL, with no REG writes except SI for 9.
         if (function < 1 || function > 12) return;
@@ -482,9 +520,7 @@ void Pc98ScriptSession::registerNativesText() {
             break;
         }
         case 6: {
-            const auto age = runtime_.numericVariables().contains("PM2_WD_GIRL_AGE")
-                ? readVariable(state, "PM2_WD_GIRL_AGE") : 10;
-            const auto resource = daughterFaceResourceName(state.bx, age);
+            const auto resource = refreshDaughterFace(state, state.bx);
             auto scratch = state;
             const auto loaded = loadFaceAt(scratch, resource, state.cx, state.dx);
             writeVariable(state, "PM2_TX_FACE_LOADED", loaded ? 1 : 0);
@@ -505,9 +541,11 @@ void Pc98ScriptSession::registerNativesText() {
             const auto guardian = state.bx;
             const auto frameX = state.cx;
             const auto frameY = state.dx;
-            if (guardian < 0 || guardian > 9) {
-                throw Error("TXF(8) guardian-star index is outside 0..9");
-            }
+            // PT_FACE_SYUGO adds 87 in DX and copies the final two DECSTR
+            // digits to F1xx. It does not reject an out-of-range selector.
+            const auto decimal = static_cast<std::uint16_t>(guardian + 87);
+            auto suffix = std::to_string(decimal % 100U);
+            if (suffix.size() == 1U) suffix.insert(suffix.begin(), '0');
 
             // BBCTOOL3.ASM TXF_08F calls WID_TEXT_ONLY_FACESYUGO with
             // DX=guardian, AX=frame byte-X and BX=frame Y. That routine draws
@@ -545,10 +583,9 @@ void Pc98ScriptSession::registerNativesText() {
             writeVariable(state, textKey("FACE_X", guardianWindow), frameX + 1);
             writeVariable(state, textKey("FACE_Y", guardianWindow), frameY + 8);
             try {
-                drawTextFaceFrame(state, guardianWindow);
-                publishUnitDecimalBuffer(state, guardian + 87, true);
-                (void)loadGeneratedFace(
-                    state, std::string("F1") + std::to_string(guardian + 87));
+                drawTextFaceFrame(state, guardianWindow, 2);
+                publishUnitDecimalBuffer(state, decimal, true);
+                (void)loadGeneratedFace(state, std::string("F1") + suffix);
             } catch (...) {
                 restoreCallState();
                 throw;

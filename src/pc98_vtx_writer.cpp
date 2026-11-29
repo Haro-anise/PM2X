@@ -181,9 +181,24 @@ bool planVisible(const Pc98GlyphAtlas& atlas, std::string_view text,
         }
         text = normalizedText;
     }
-    if (!decodePc98VtxText(text, tokens, result.diagnostic) ||
-        !prepareGlyphs(atlas, tokens, style, glyphs, result.diagnostic))
-        return false;
+    if (layout.applyTalkerPunctuation) {
+        // TKTPRN passes each character individually to VTXPOR. A lone '@'
+        // or control byte produces no ink but TK1CHR still advances a cell.
+        for (std::size_t i = 0; i < text.size() && text[i] != '\0';) {
+            const auto c = static_cast<std::uint8_t>(text[i]);
+            if (c == '@' || c < 0x20) {
+                tokens.push_back({0U, true, c, 0U, 1U});
+                ++i;
+                continue;
+            }
+            const auto count = vtxLeadByte(c) && i + 1 < text.size() ? 2U : 1U;
+            std::vector<Pc98TextToken> one;
+            if (!decodePc98VtxText(text.substr(i,count), one, result.diagnostic)) return false;
+            tokens.insert(tokens.end(),one.begin(),one.end());
+            i += count;
+        }
+    } else if (!decodePc98VtxText(text, tokens, result.diagnostic)) return false;
+    if (!prepareGlyphs(atlas, tokens, style, glyphs, result.diagnostic)) return false;
 
     const auto clipLeft = std::min<std::int64_t>(
         targetWidth, static_cast<std::int64_t>(layout.clip.x.value) * 8);
@@ -195,8 +210,9 @@ bool planVisible(const Pc98GlyphAtlas& atlas, std::string_view text,
         targetHeight, static_cast<std::int64_t>(layout.clip.y) +
                       layout.clip.height);
     const auto initialLeft = static_cast<std::int64_t>(layout.clip.x.value) * 8;
-    auto cursorX = std::clamp(static_cast<std::int64_t>(layout.cursorXBytes) * 8,
-                              clipLeft, clipRight);
+    auto cursorX = layout.applyTalkerPunctuation
+        ? static_cast<std::int64_t>(layout.cursorXBytes) * 8
+        : std::clamp(static_cast<std::int64_t>(layout.cursorXBytes) * 8, clipLeft, clipRight);
     auto cursorY = static_cast<std::int64_t>(layout.cursorY);
     const auto lineOrigin = static_cast<std::int64_t>(
         layout.lineOriginXBytes) * 8;
@@ -208,15 +224,25 @@ bool planVisible(const Pc98GlyphAtlas& atlas, std::string_view text,
     int scrollRows = 0;
     operations.clear();
     for (const auto& token : tokens) {
-        if (token.lineBreak) {
+        const bool silent = token.lineBreak && layout.applyTalkerPunctuation;
+        if (token.lineBreak && !silent) {
             cursorX = lineOrigin;
             cursorY += token.sourceByte0 == static_cast<std::uint8_t>('@')
                 ? scaledHeight(16, style.sizeMode)
                 : layout.lineStepScanlines;
             continue;
         }
-        const auto& glyph = glyphs[glyphIndex];
-        if (layout.wrapAndScroll && cursorX + glyph.width > logicalRight) {
+        const auto glyphWidth = silent ? scaledWidth(8, style.sizeMode) : glyphs[glyphIndex].width;
+        const auto glyphHeight = silent ? scaledHeight(16, style.sizeMode) : glyphs[glyphIndex].height;
+        // TK1CHR/TK2WDCHR test NOW_LIN first. A pending explicit LF
+        // at the bottom scrolls once and resets the byte column.
+        if (layout.applyTalkerPunctuation && layout.wrapAndScroll && cursorY >= logicalBottom) {
+            operations.push_back({RasterOp::Kind::Scroll, 0U, 0, layout.lineStepScanlines});
+            cursorY = logicalBottom - layout.lineStepScanlines;
+            cursorX = lineOrigin;
+            ++scrollRows;
+        }
+        if (layout.wrapAndScroll && cursorX + glyphWidth > logicalRight) {
             // TK2WDCHR keeps 8143/8144 on this line and draws 8176 one
             // byte-column to the left at the final column. The general
             // full-width wrapping rule must not eat those source exceptions.
@@ -227,16 +253,16 @@ bool planVisible(const Pc98GlyphAtlas& atlas, std::string_view text,
             const bool hangingPunctuation = layout.applyTalkerPunctuation &&
                 sourceKanji && (token.sourceByte1 == 0x43U ||
                                 token.sourceByte1 == 0x44U);
-            if (hangingQuote && cursorX <= logicalRight && cursorX >= lineOrigin + 8)
+            if (hangingQuote && cursorX < logicalRight && cursorX >= lineOrigin + 8)
                 cursorX -= 8;
-            else if (!hangingPunctuation || cursorX > logicalRight) {
+            else if (!hangingPunctuation || cursorX >= logicalRight) {
                 cursorX = lineOrigin;
                 cursorY += layout.lineStepScanlines;
             }
         }
         int localScrolls = 0;
         while (layout.wrapAndScroll && clipBottom > clipTop &&
-               (layout.maxLines > 0 ? cursorY >= logicalBottom : cursorY + glyph.height > clipBottom)) {
+               (layout.maxLines > 0 ? cursorY >= logicalBottom : cursorY + glyphHeight > clipBottom)) {
             if (++localScrolls > targetHeight + 1 ||
                 scrollRows > std::numeric_limits<int>::max() - 1) {
                 result.diagnostic = "PC-98 VTX scroll count exceeds the target";
@@ -254,10 +280,11 @@ bool planVisible(const Pc98GlyphAtlas& atlas, std::string_view text,
             result.diagnostic = "PC-98 VTX cursor exceeds host coordinates";
             return false;
         }
-        operations.push_back({RasterOp::Kind::Glyph, glyphIndex,
-                              cursorX, cursorY});
-        cursorX += glyph.width;
-        ++glyphIndex;
+        if (!silent) {
+            operations.push_back({RasterOp::Kind::Glyph, glyphIndex, cursorX, cursorY});
+            ++glyphIndex;
+        }
+        cursorX += glyphWidth;
     }
     if (cursorX < std::numeric_limits<int>::min() ||
         cursorX > std::numeric_limits<int>::max() ||
