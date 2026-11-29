@@ -2916,6 +2916,15 @@ RuntimeResult PmBasicRuntime::runInternal(const PmScript& script,
                     appendCapture("\r\n");
                 }
             } else if (!suppressLineFeed &&
+                       // BBTEXT.ASM BBMES_KANJI emits an implicit LF only
+                       // when the literal run reaches CR/TAG_BINSPACE.
+                       // A terminal native/local call is dispatched by
+                       // BBCOMPIL, which skips padding without a text LF.
+                       // EVNT042: TXA(first) + separator + TXA(family),
+                       // followed by @L, must advance exactly once.
+                       !(script.platform == ScriptPlatform::Pc98Japanese &&
+                         !messageParts.empty() &&
+                         messageParts.back().kind == MessagePart::Kind::Call) &&
                        context->inlineCommand <= messageParts.size() &&
                        emitCall("TXLF", {})) {
                 return result;
