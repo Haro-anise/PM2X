@@ -1,4 +1,6 @@
 #include "pm2/retail_session.hpp"
+#include "pm2/retail_shell_bridge.hpp"
+#include "pm2/pc98_save.hpp"
 #include "pm2/pm2_renderer.hpp"
 #include "pm2/pc98_host_input.hpp"
 #include "pm2/pc98_mini_font.hpp"
@@ -14,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -1213,6 +1216,23 @@ void testSelectorAbiAndAudioQueue() {
             commands[3].command == C::Stop, "audio command order or timer isolation failed");
     require(sound.session().takeAudioCommands().empty(), "audio events replayed after drain");
 
+    Fixture namesFixture;
+    namesFixture.writeScript("PARC(5)\r\nMUSIC(0,\"P1 extra\")\r\nMUSIC(0,\"P2.M\")\r\nMUSIC(0,\"1234567890123456789012345\")\r\nDONE=1");
+    pm2::RetailSession names(namesFixture.root);
+    names.session().setSourceAudioCapabilities(caps);
+    names.session().start("F1PT.GNX");
+    names.session().setHostNumericVariable("MUSIC_ONOFF", 1);
+    names.session().setHostNumericVariable("FLAG_FM_ENABLE", 1);
+    (void)names.advanceAt(0);
+    const auto namedEvents = names.session().takeAudioCommands();
+    require(names.session().runtime().variable("FLAG_FM_BORD")==1 &&
+            names.session().runtime().variable("FLAG_MIDI_BORD")==1,
+            "PARC(5) did not persist board flags");
+    require(namedEvents.size()==3 && namedEvents[0].currentResource=="P1.M" &&
+            namedEvents[1].currentResource=="P2.M.M" &&
+            namedEvents[2].currentResource=="12345678901234567890.M",
+            "source PAT_FLNSET terminator/length/suffix mismatch");
+
     Fixture disabledFixture;
     disabledFixture.writeScript("PLAY(1003)\r\nMUSIC(8,60)\r\nDONE=1");
     pm2::RetailSession disabled(disabledFixture.root);
@@ -1248,6 +1268,222 @@ void testSelectorAbiAndAudioQueue() {
             fade.session().runtime().variable("FOUT_TIMER") == 0 &&
             !events[0].playing && !events[0].fading,
             "INTMUS did not stop once at the fade deadline");
+}
+
+void testDeveloperFestivalSchedule() {
+    Fixture fixture;
+    std::ofstream(fixture.root / "TEST.TXT", std::ios::binary)
+        << "SCHED_SECTION[0]=2\r\nSCHED_WORKS[0]=8\r\nSCH_STARTDAY[0]=19\r\n"
+           "SCH_ENDDAY[0]=21\r\nSCH_COUNT=3\r\nSCH_NOW=2\r\nLOAD(\"SSRUNS\")\r\n";
+    std::ofstream(fixture.root / "SSRUNS.TXT", std::ios::binary)
+        << "A=SCHED_SECTION[3]\r\nB=SCHED_WORKS[3]\r\n"
+           "C=SCH_STARTDAY[3]\r\nD=SCH_ENDDAY[3]\r\nRET\r\n";
+    const auto provider = pm2::ScriptProvider::open(fixture.root);
+    for (bool developer : {false, true}) {
+        pm2::Pc98ScriptSession session(provider);
+        if (developer) session.enableDeveloperShops();
+        session.setInteractive(false);
+        session.start("TEST.TXT");
+        const auto result = session.step(10000);
+        require(!session.active(), "festival fixture did not finish: " + result.detail);
+        const auto& vm = session.runtime();
+        require(vm.variable("SCHED_SECTION[0]") == (developer ? 4 : 2) &&
+                    vm.variable("SCH_NOW") == (developer ? 0 : 2),
+                "festival schedule was not initialized exclusively for developer entry");
+        require(vm.variable("A") == (developer ? 0 : 8) && vm.variable("B") == 19 &&
+                    vm.variable("C") == 21 && vm.variable("D") == (developer ? 1 : 3),
+                "schedule indexes did not preserve adjacent source words");
+    }
+}
+
+void testAnimationUsesEventBank() {
+    Fixture fixture;
+    writeSolidPt1Rect(fixture.root, "RAW.PT1", 2, 2, 1);
+    writeSolidPt1Rect(fixture.root, "FRM04.PT1", 1, 1, 3);
+    writeSolidPt1Rect(fixture.root, "EV.PT1", 1, 1, 2);
+    writeSolidPt1Rect(fixture.root, "TAIL.PT1", 1, 1, 4);
+    fixture.writeScript(
+        "WWIVENT(3,0,\"EV\")\r\nWWANIME(14,1)\r\nWWANIME(4,1)\r\n"
+        "WWANIME(6,1,\"TAIL\")\r\nWWANIME(7,1,2,1,0)\r\nWWANIME(5,1)\r\n"
+        "B1=PM2_PICTUER_LOAD_BANK\r\nPTBK(2)\r\nWWANIME(11,1,\"RAW\",5)\r\n"
+        "B2=PM2_PICTUER_LOAD_BANK\r\nB3=PM2_PTBK_BANK\r\n"
+        "B4=MY_PUT_BANK\r\nPIC(11)\r\nWWANIME(99,1)\r\n"
+        "WWANIME(10,1,0,0,0,180)\r\nWWANIME(5,1)");
+    const auto provider = pm2::ScriptProvider::open(fixture.root);
+    pm2::Pc98ScriptSession session(provider);
+    session.setInteractive(false);
+    session.start("F1PT.GNX");
+    const auto result = session.step(10000);
+    require(!session.active(), "animation fixture did not finish: " + result.detail);
+    const auto& vm = session.runtime();
+    require(vm.variable("B1") == 4 && vm.variable("B2") == 0 &&
+                vm.variable("B3") == 5 && vm.variable("B4") == 2,
+            "WWANIME confused the event load, physical, and reserved banks");
+    require(vm.variable("PM2_PIC_DRAW_TARGET") == 0,
+            "WWANIME did not reset the PIC draw target");
+    const auto& pixels = session.videoState().legacyWritePage().indexedPixels;
+    require(pixels.at(64 * 640 + 104) == 2 && pixels.at(65 * 640 + 120) == 4,
+            "event bank record zero or masked animation frame was lost");
+}
+
+void testEffectWaitRegisters() {
+    for (const auto& [selector, frames] :
+         {std::pair{2, 9}, std::pair{9, 11}, std::pair{10, 11},
+          std::pair{11, 10}, std::pair{12, 10}, std::pair{13, 7}}) {
+        Fixture fixture;
+        fixture.writeScript("PALET_SET(0)\r\nEFC(" +
+                            std::to_string(selector) + ")");
+        const auto provider = pm2::ScriptProvider::open(fixture.root);
+        pm2::Pc98ScriptSession session(provider);
+        session.setInteractive(true);
+        session.start("F1PT.GNX");
+        for (int tick = 0; tick <= frames * 2; ++tick) {
+            session.setHostTick60(tick);
+            (void)session.step(10000);
+            const int phase = tick / 2;
+            int hue = 0;
+            int saturation = 100;
+            int brightness = 100;
+            int white = 0;
+            switch (selector) {
+            case 2:
+                if (phase % 3 == 2) {
+                    saturation = 10;
+                    white = 60;
+                }
+                break;
+            case 9:
+                brightness = saturation = 50 + 5 * std::min(phase, 10);
+                break;
+            case 10:
+                brightness = saturation = 100 - 5 * std::min(phase, 10);
+                break;
+            case 11:
+                hue = 20 * std::min(phase + 1, 9);
+                white = 4 * std::min(phase + 1, 9);
+                break;
+            case 12:
+                hue = 180 - 20 * std::min(phase + 1, 9);
+                white = 36 - 4 * std::min(phase + 1, 9);
+                break;
+            case 13: {
+                const int step = std::min(phase, 6);
+                white = 20 * std::min(step, 6 - step);
+                break;
+            }
+            }
+            const auto& vm = session.runtime();
+            require(vm.variable("CRXVEW") == hue &&
+                        vm.variable("CRXCNS") == saturation &&
+                        vm.variable("CRXBRI") == brightness &&
+                        vm.variable("CRXWHI") == white,
+                    "EFC register mismatch at selector " + std::to_string(selector) +
+                        ", tick " + std::to_string(tick));
+            require(session.active() == (tick < frames * 2),
+                    "EFC wait finished at the wrong tick");
+        }
+    }
+}
+
+void testDiskHeaderWords() {
+    Fixture fixture;
+    pm2::Pc98SaveData save;
+    save.saveYear = 1214;
+    save.saveMonth = 7;
+    save.saveWeekday = 3;
+    save.saveDay = 19;
+    pm2::Pc98SaveFile::write(fixture.root / "F101.GNX", save);
+    std::ofstream(fixture.root / "F102.GNX");
+    fixture.writeScript(
+        "FFDISK(3,101)\r\nFIRST_SLOT=DAT_NUMBER\r\nFIRST_YEAR=HD_YEAR\r\n"
+        "FIRST_MONTH=HD_MONTH\r\nFIRST_WEEK=HD_WEEK\r\nFIRST_DAY=HD_DAY\r\n"
+        "FFDISK(3,2)\r\nSTATUS=AX");
+    const auto provider = pm2::ScriptProvider::open(fixture.root);
+    pm2::Pc98ScriptSession session(provider);
+    session.setClassicSaveDirectory(fixture.root);
+    session.setInteractive(false);
+    session.start("F1PT.GNX");
+    (void)session.step(10000);
+    const auto& vm = session.runtime();
+    require(vm.variable("FIRST_SLOT") == 101 && vm.variable("FIRST_YEAR") == 1214 &&
+                vm.variable("FIRST_MONTH") == 7 && vm.variable("FIRST_WEEK") == 3 &&
+                vm.variable("FIRST_DAY") == 19,
+            "FFDISK did not publish the slot word and populated header");
+    require(vm.variable("DAT_NUMBER") == 2 && vm.variable("STATUS") == 0 &&
+                vm.variable("HD_YEAR") == 0 && vm.variable("HD_MONTH") == 0 &&
+                vm.variable("HD_WEEK") == 0 && vm.variable("HD_DAY") == 0,
+            "FFDISK did not publish the zero-filled second header");
+}
+
+void testTerminalTextCallKeepsBothRows() {
+    Fixture fixture;
+    fixture.writeScript(
+        "TXLC(5,5,260,0)\r\nTXOPEN(5)\r\n"
+        "TXA(FIRST)\x81\x45" "TXA(FAMILY)\r\n@L\r\n"
+        "TXPOINT(16)\x82\xa0");
+    pm2::Pc98GlyphAtlas atlas;
+    addSolidTestGlyphs(atlas, "AB16\x81\x45\x82\xa0");
+    const auto provider = pm2::ScriptProvider::open(fixture.root);
+    for (bool paced : {false, true}) {
+        pm2::Pc98ScriptSession session(provider);
+        session.setPc98GlyphAtlas(&atlas);
+        session.setInteractive(paced);
+        session.start("F1PT.GNX");
+        auto& vm = const_cast<pm2::PmBasicRuntime&>(session.runtime());
+        vm.setStringVariable("FIRST", "A");
+        vm.setStringVariable("FAMILY", "B");
+        if (paced) {
+            vm.setVariable("FLAG_TIMER1", 1);
+            vm.setVariable("WAIT_TIMER1", 2);
+        }
+        std::uint64_t tick = 0;
+        for (int step = 0; step < 32 && session.active(); ++step) {
+            session.setHostTick60(tick);
+            const auto result = session.step(10000);
+            require(result.reason != pm2::RuntimeResult::StopReason::UnsupportedStatement &&
+                        result.reason != pm2::RuntimeResult::StopReason::NotCompiledLine,
+                    result.detail);
+            tick += std::max(1, vm.variable("PM2_VSYNC_MAIN_REMAINING"));
+        }
+        require(!session.active(), "caption fixture did not finish");
+        const auto text = vm.stringVariable("PM2_TX_BUFFER[5]");
+        require(std::count(text.begin(), text.end(), '\n') == 2,
+                "terminal text call duplicated the following explicit LF");
+        const auto x = vm.variable("PM2_TX_SCROLL_BASE_X[5]") * 8;
+        const auto y = vm.variable("PM2_TX_SCROLL_BASE_Y[5]");
+        require(vm.variable("PM2_TX_TEXT_Y[5]") == y + 44,
+                "the two-line caption scrolled");
+        const auto& page = session.videoState().legacyWritePage();
+        require(page.indexedPixels.at(y * 640 + x) == 15 &&
+                    page.indexedPixels.at((y + 22) * 640 + x) == 15,
+                "one of the two caption rows disappeared");
+    }
+}
+
+void testEquipmentRightColumnFocus() {
+    Fixture fixture;
+    fixture.writeScript("ITEMPRN(5,1)\r\nITEMID_CNT=12\r\nITEMSLCT(1)");
+    pm2::RetailSession retail(fixture.root);
+    retail.session().start("F1PT.GNX");
+    retail.enterRetailPresentation();
+    (void)retail.advanceAt(0);
+    require(retail.view().pendingNative == "ITEMSLCT" &&
+                retail.view().item.functionEnabled,
+            "equipment fixture did not reach its selector");
+    pm2::ShellState shell;
+    using Direction = pm2::Pm2FocusDirection;
+    for (const auto& [id, direction, inward] :
+         {std::tuple{11, Direction::Up, Direction::Down},
+          std::tuple{7, Direction::Down, Direction::Up}}) {
+        shell.ui_focus_semantic_id = id;
+        require(retail.setItemSelectorFocus(id), "cannot focus equipment edge");
+        require(pm2::move_retail_ui_focus(shell, retail, direction) &&
+                    shell.ui_focus_semantic_id == id,
+                "equipment focus wrapped at a right-column edge");
+        require(pm2::move_retail_ui_focus(shell, retail, inward) &&
+                    shell.ui_focus_semantic_id != id,
+                "inward equipment movement was clamped");
+    }
 }
 
 void testMainCommandDayLifecycleAndExit() {
@@ -1305,6 +1541,12 @@ void testMainCommandDayLifecycleAndExit() {
 int main() {
     try {
         testMainCommandDayLifecycleAndExit();
+        testDiskHeaderWords();
+        testEffectWaitRegisters();
+        testAnimationUsesEventBank();
+        testDeveloperFestivalSchedule();
+        testEquipmentRightColumnFocus();
+        testTerminalTextCallKeepsBothRows();
         testSelectorAbiAndAudioQueue();
         testAudioCheckpointConsumerReinitializesMidi();
         testTimer2AdvancesWithoutStatusPoll();
