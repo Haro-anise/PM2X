@@ -1486,13 +1486,6 @@ void Pc98ScriptSession::registerNativesGameplay() {
     // RANDAM/RAND999X are translated as complete source procedures, not
     // piecemeal formulas. The legacy runtime supplies QRDGET and publishes
     // REG_AX/IRND/RNDOLD according to the original routine's write set.
-    const auto retailRandam = [this](std::int32_t maximum) {
-        const auto call = asm98::randam(
-            static_cast<std::uint16_t>(maximum),
-            [this]() { return static_cast<std::uint16_t>(nextRandomSample()); });
-        if (call.writesRndold) runtime_.setVariable("RNDOLD", call.rndold);
-        return static_cast<std::int32_t>(call.ax);
-    };
     const auto retailRand999 = [this](std::int32_t maximum) {
         const auto call = asm98::rand999x(
             static_cast<std::uint16_t>(maximum),
@@ -1502,11 +1495,8 @@ void Pc98ScriptSession::registerNativesGameplay() {
     };
     // RDM is a PM-BASIC local subroutine, not a KS2TBL native command.
     // Missing local labels must fault instead of being replaced by C++.
-    nativeApi_.registerFunction("RANDAM", [this, retailRandam](PmBasicAbiState& state) {
-        // ASM CMP CX,1 uses unsigned WORD comparison, not signed host int.
-        const auto value = retailRandam(state.ax);
-        state.ax = value;
-        writeVariable(state, "IRND", value);
+    nativeApi_.registerFunction("RANDAM", [this](PmBasicAbiState& state) {
+        state.ax = sourceRandam(state, static_cast<std::uint16_t>(state.ax));
     });
     nativeApi_.registerFunction("IRAND2", [this](PmBasicAbiState& state) {
         const auto call = asm98::irand2(
@@ -1638,7 +1628,9 @@ void Pc98ScriptSession::registerNativesGameplay() {
         const auto remaining = std::max<std::int32_t>(
             0, readVariable(state, "PM2_TIMER1_REMAINING"));
         if (hostWaitResumeNative_ == "WAIT1") hostWaitResumeNative_.clear();
-        if (interactive_ && remaining > 0) {
+        if (interactive_ && (remaining > 0 ||
+            (openingPresentationSync_ && currentProgram_ == "OPENING.TXT" &&
+             !state.retryingPendingCall))) {
             state.yield = true;
             state.yieldReason = "WAIT1 timer wait";
             state.repeatOnYield = true;
@@ -1684,7 +1676,9 @@ void Pc98ScriptSession::registerNativesGameplay() {
         const auto remaining = std::max<std::int32_t>(
             0, readVariable(state, "PM2_TIMER2_REMAINING"));
         if (hostWaitResumeNative_ == "WAIT2") hostWaitResumeNative_.clear();
-        if (interactive_ && remaining > 0) {
+        if (interactive_ && (remaining > 0 ||
+            (openingPresentationSync_ && currentProgram_ == "OPENING.TXT" &&
+             !state.retryingPendingCall))) {
             state.yield = true;
             state.yieldReason = "WAIT2 timer wait";
             state.repeatOnYield = true;
@@ -2182,12 +2176,7 @@ void Pc98ScriptSession::registerNativesGameplay() {
             const auto pageBase = page * pageSize;
             const auto visibleCount = std::clamp(count - pageBase, 0, pageSize);
             const auto maximum = visibleCount + 1;
-            auto random = std::int32_t{1};
-            if (maximum > 1) {
-                const auto bucket = 20000 / maximum;
-                random = ((nextRandomSample() - 1) * 100) / bucket + 1;
-                if (random > maximum) random = maximum;
-            }
+            const auto random = sourceRandam(state, static_cast<std::uint16_t>(maximum));
             auto selected = random - 1;
             if (selected == visibleCount) {
                 selected = -1;

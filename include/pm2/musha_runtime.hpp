@@ -75,8 +75,19 @@ public:
     int remaining_time() const noexcept { return state_.saved_remaining_time; }
     void clear_remaining_time() noexcept;
     void advance_clock(std::uint64_t host_tick) noexcept;
+    // Central TMINT owns the WORD decrement; avoid a second debit in adapter calls.
+    void projectSourceTimers(std::uint16_t timer5, std::uint16_t timer8,
+                             std::uint64_t sourceTick) noexcept {
+        state_.remaining_time = timer5;
+        timer8_ = timer8;
+        if (state_.active_effect != 0) state_.effect_wait_ticks = timer8_;
+        last_accounted_tick_ = sourceTick;
+    }
+    std::uint16_t timer8() const noexcept { return timer8_; }
+    void setTimer8(std::uint16_t ticks) noexcept { timer8_ = ticks; }
     MushaAbiSnapshot abi_snapshot() const noexcept;
     bool walking() const noexcept { return walking_; }
+    bool waitingForMovementInput() const noexcept { return movement_input_wait_; }
     void reload_resources(const MushaResourceStore& resources);
     void reload_map_data(const MushaResourceStore& resources);
     MushaStepResult step(const MushaStepRequest& request);
@@ -105,14 +116,14 @@ private:
     MushaFieldState state_;
     bool walking_{};
     std::optional<std::uint64_t> last_accounted_tick_;
-    std::optional<std::uint64_t> next_movement_tick_;
+    std::uint16_t timer8_{};
     int pending_movement_x_{};
     int pending_movement_y_{};
     bool slip_active_{};
+    bool movement_input_wait_{}; // MAP_MOVE_MOUSE, not MAP_MOVE_LOOP
     int last_direction_x_{1};
     int last_direction_y_{1};
     std::vector<FieldEffectStep> effect_steps_;
-    std::optional<std::uint64_t> last_effect_tick_;
 };
 
 } // namespace pm2

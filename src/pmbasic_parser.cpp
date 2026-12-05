@@ -402,6 +402,16 @@ PmStatement parseLine(const std::string& scriptName,
         return statement;
     }
     statement.location.column = statement.tokens.front().column;
+    // QUESTION_IF and QES_JUMP_SCH: false skips only the physical line.
+    const bool quickIf = platform == ScriptPlatform::Pc98Japanese &&
+        statement.tokens.front().kind == PmTokenKind::Text &&
+        statement.tokens.front().lexeme == "?" && statement.tokens.size() > 1 &&
+        (statement.tokens[1].kind == PmTokenKind::LeftParen ||
+         statement.tokens[1].kind == PmTokenKind::Identifier);
+    if (quickIf) {
+        statement.tokens.front().kind = PmTokenKind::Identifier;
+        statement.tokens.front().lexeme = "IF";
+    }
     const auto& first = statement.tokens.front();
 
     // Lowercase identifiers on their own are source text in the PC-98
@@ -498,7 +508,38 @@ PmStatement parseLine(const std::string& scriptName,
     statement.name = first.lexeme;
     if (first.lexeme == "IF") {
         statement.kind = PmStatementKind::If;
+        if (quickIf) statement.name = "?";
         std::size_t cursor = 1;
+        // SET_IF_CMDSET accepts a single unparenthesized predicate.
+        if (platform == ScriptPlatform::Pc98Japanese && cursor < statement.tokens.size() &&
+            statement.tokens[cursor].kind == PmTokenKind::Identifier) {
+            const auto operand = [&]() {
+                if (cursor < statement.tokens.size() && statement.tokens[cursor].kind == PmTokenKind::Operator &&
+                    (statement.tokens[cursor].lexeme == "+" || statement.tokens[cursor].lexeme == "-")) ++cursor;
+                if (cursor >= statement.tokens.size()) return;
+                ++cursor;
+                if (cursor < statement.tokens.size() && statement.tokens[cursor].kind == PmTokenKind::LeftBracket) {
+                    int depth = 0;
+                    do { const auto k=statement.tokens[cursor++].kind;
+                        if(k==PmTokenKind::LeftBracket)++depth;
+                        else if(k==PmTokenKind::RightBracket)--depth;
+                    } while(cursor<statement.tokens.size() && depth>0);
+                }
+            };
+            operand();
+            if (cursor < statement.tokens.size() && statement.tokens[cursor].kind == PmTokenKind::Operator &&
+                statement.tokens[cursor].lexeme != "+" && statement.tokens[cursor].lexeme != "-") {
+                const auto op=statement.tokens[cursor++].lexeme;
+                if(op=="=" && cursor<statement.tokens.size() && statement.tokens[cursor].kind==PmTokenKind::Operator &&
+                   (statement.tokens[cursor].lexeme=="<" || statement.tokens[cursor].lexeme==">")) ++cursor;
+                operand();
+            }
+            statement.condition.push_back({PmTokenKind::LeftParen,"(",lineNumber,first.column});
+            statement.condition.insert(statement.condition.end(),statement.tokens.begin()+1,statement.tokens.begin()+cursor);
+            statement.condition.push_back({PmTokenKind::RightParen,")",lineNumber,first.column});
+            statement.inlineBody.assign(statement.tokens.begin()+cursor,statement.tokens.end());
+            return statement;
+        }
         std::size_t depth = 0;
         bool sawCondition = false;
         for (; cursor < statement.tokens.size(); ++cursor) {

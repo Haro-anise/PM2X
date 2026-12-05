@@ -52,14 +52,66 @@ void Pc98ScriptSession::registerNativesText() {
     });
 
 
+    // WID_TEXT_CLOSE changes WIDTEXT_TYPE, but does not call TKTSTL.
+    // Keep the active TALKER style separate from the frame/face selection.
     const auto currentTextWindow = [this](const PmBasicAbiState& state) {
-        const auto type = readVariable(state, "PM2_TX_CURRENT");
+        const auto window = readVariable(state, "PM2_TX_CURRENT");
+        const auto style = readVariable(state, "PM2_TX_STYLE_CURRENT");
+        const auto type = window == 4 ? 4 : validTextWindow(style) ? style : window;
         if (!validTextWindow(type)) {
             throw Error("text output has no valid current window");
         }
         return type;
     };
-    // TALKER accepts E0..FC independently of the physical font repertoire.
+    // WIDTEXT TEXT_STYLE_01..19 select six resident TALKER handles.
+    // CHG_HANDLE saves NOW_CLM/NOW_LIN by handle, not by window type.
+    const auto activateTextStyle = [this](PmBasicAbiState& state, int type) {
+        static constexpr std::array<int, 20> handles{
+            0,1,2,3,4,5,5,1,3,6,1,3,1,1,2,3,1,2,3,3};
+        const auto old = readVariable(state, "PM2_TX_STYLE_CURRENT");
+        const auto handleKey = [](const char* name, int handle) {
+            return std::string("PM2_TALKER_") + name + '[' + std::to_string(handle) + ']';
+        };
+        if (validTextWindow(old)) {
+            const auto x = readVariable(state, textKey("TEXT_X", old)) -
+                           readVariable(state, textKey("SCROLL_BASE_X", old));
+            const auto step = std::max(1, readVariable(state, textKey("LINE_STEP", old)));
+            const auto y = (readVariable(state, textKey("TEXT_Y", old)) -
+                            readVariable(state, textKey("SCROLL_BASE_Y", old))) / step;
+            writeVariable(state, handleKey("COL", handles[old]), x);
+            writeVariable(state, handleKey("LIN", handles[old]), y);
+        }
+        // TXLC changes the resident style table, not the loaded TALKER origin.
+        if (readVariable(state, textKey("LOCATE_PENDING", type)) != 0) {
+            writeVariable(state, textKey("SCROLL_BASE_X", type),
+                          readVariable(state, textKey("LOCATE_X", type)));
+            writeVariable(state, textKey("SCROLL_BASE_Y", type),
+                          readVariable(state, textKey("LOCATE_Y", type)));
+            writeVariable(state, textKey("LOCATE_PENDING", type), 0);
+        }
+        const auto col = readVariable(state, handleKey("COL", handles[type]));
+        const auto lin = readVariable(state, handleKey("LIN", handles[type]));
+        const auto step = std::max(1, readVariable(state, textKey("LINE_STEP", type)));
+        writeVariable(state, textKey("TEXT_X", type),
+                      readVariable(state, textKey("SCROLL_BASE_X", type)) + col);
+        writeVariable(state, textKey("TEXT_Y", type),
+                      readVariable(state, textKey("SCROLL_BASE_Y", type)) + lin * step);
+        writeVariable(state, "PM2_TX_STYLE_CURRENT", type);
+    };
+    // WID_TEXT_OPEN/CLOSE/STRIME copy WINDOW_STYLE_TABLE into WINDOW_TBL_TOP.
+    // TXLC only changes the resident entry; the loaded frame stays unchanged
+    // even when the same window is currently selected. All 19 entries use
+    // the same rule; TALKER selection remains independent on TXCLOSE.
+    static constexpr std::array<const char*, 11> frameFields{
+        "X", "Y", "FACE", "FACE_X", "FACE_Y", "FACE_WIDTH", "FACE_HEIGHT",
+        "FACE_BACKUP", "FACE_BACKUP_X", "FACE_BACKUP_Y", "WIDTH"};
+    const auto loadWindowStyle = [this](PmBasicAbiState& state, int type) {
+        for (const auto* field : frameFields)
+            writeVariable(state, textKey(field, type),
+                readVariable(state, textKey(std::string("RESIDENT_") + field, type)));
+    };
+    // TALKER BBSJISCHK accepts E0..FC independently of the narrower
+    // physical JIS font repertoire. Timing/counts follow the source byte loop.
     const auto talkerGlyphBytes = [](std::string_view text, std::size_t offset) {
         const auto lead = static_cast<unsigned char>(text[offset]);
         const bool doubleByte = (lead >= 0x81 && lead <= 0x9f) ||
@@ -250,8 +302,31 @@ void Pc98ScriptSession::registerNativesText() {
         // WID_TEXT_LOCATE stores the full face-position WORD. Only 3,
         // 4 and 1 select special geometry; every other WORD takes the
         // ordinary right-side coordinate branch (including 0).
-        updateTextFacePosition(state, state.ax, state.bx, state.cx,
+        const auto type = state.ax;
+        std::array<std::int32_t, frameFields.size()> loaded{};
+        for (std::size_t i = 0; i < frameFields.size(); ++i)
+            loaded[i] = readVariable(state, textKey(frameFields[i], type));
+        const auto oldX = readVariable(state, textKey("TEXT_X", type));
+        const auto oldY = readVariable(state, textKey("TEXT_Y", type));
+        const auto baseX = readVariable(state, textKey("SCROLL_BASE_X", type));
+        const auto baseY = readVariable(state, textKey("SCROLL_BASE_Y", type));
+        updateTextFacePosition(state, type, state.bx, state.cx,
                                static_cast<std::uint16_t>(state.dx));
+        for (std::size_t i = 0; i < frameFields.size(); ++i) {
+            const auto* field = frameFields[i];
+            writeVariable(state, textKey(std::string("RESIDENT_") + field, type),
+                readVariable(state, textKey(field, type)));
+            writeVariable(state, textKey(field, type), loaded[i]);
+        }
+        writeVariable(state, textKey("LOCATE_X", type),
+                      readVariable(state, textKey("SCROLL_BASE_X", type)));
+        writeVariable(state, textKey("LOCATE_Y", type),
+                      readVariable(state, textKey("SCROLL_BASE_Y", type)));
+        writeVariable(state, textKey("LOCATE_PENDING", type), 1);
+        writeVariable(state, textKey("TEXT_X", type), oldX);
+        writeVariable(state, textKey("TEXT_Y", type), oldY);
+        writeVariable(state, textKey("SCROLL_BASE_X", type), baseX);
+        writeVariable(state, textKey("SCROLL_BASE_Y", type), baseY);
     });
     nativeApi_.registerFunction("VTXSIZ", [this](PmBasicAbiState& state) {
         if (state.ax < 0 || state.ax > 3) {
@@ -259,14 +334,11 @@ void Pc98ScriptSession::registerNativesText() {
         }
         writeVariable(state, "PM2_TX_GLYPH_SIZE", state.ax);
     });
-    nativeApi_.registerFunction("VTXCOL", [this](PmBasicAbiState& state) {
+    nativeApi_.registerFunction("VTXCOL", [this, currentTextWindow](PmBasicAbiState& state) {
         if (state.ax < 0 || state.ax > 15) {
             throw Error("VTXCOL color is outside 0..15");
         }
-        const auto type = readVariable(state, "PM2_TX_CURRENT");
-        if (!validTextWindow(type)) {
-            throw Error("VTXCOL has no valid current text window");
-        }
+        const auto type = currentTextWindow(state);
         writeVariable(state, textKey("GLYPH_COLOR", type), state.ax);
     });
     nativeApi_.registerFunction("TXTSZ", [this](PmBasicAbiState& state) {
@@ -282,7 +354,7 @@ void Pc98ScriptSession::registerNativesText() {
         writeVariable(state, "PM2_TX_BUFFER_CAPACITY",
                       capacities[static_cast<std::size_t>(state.ax)]);
     });
-    nativeApi_.registerFunction("TXSLCT", [this](PmBasicAbiState& state) {
+    nativeApi_.registerFunction("TXSLCT", [this, activateTextStyle, loadWindowStyle](PmBasicAbiState& state) {
         const auto type = state.ax;
         if (!validTextWindow(type)) {
             throw Error("TXSLCT text-window type is outside 1..19");
@@ -291,6 +363,9 @@ void Pc98ScriptSession::registerNativesText() {
         // selects the window/text style tables; it does not ask for or return
         // a menu choice (SLCT/SLCTX own that separate input ABI).
         writeVariable(state, "PM2_TX_CURRENT", type);
+        if (type == 4) return; // CHECK_MACHINE_SKIP on PC-98.
+        loadWindowStyle(state, type);
+        activateTextStyle(state, type);
         // TALKER.ASM::TKTSTL copies the style's character parameters.
         writeVariable(state, "PM2_TX_GLYPH_SIZE", 0);
         writeVariable(state, textKey("GLYPH_COLOR", type),
@@ -318,7 +393,7 @@ void Pc98ScriptSession::registerNativesText() {
                         validTextWindow(type) ? type : 0);
     });
 
-    nativeApi_.registerFunction("TXOPEN", [this, clearTextInterior](PmBasicAbiState& state) {
+    nativeApi_.registerFunction("TXOPEN", [this, clearTextInterior, activateTextStyle, loadWindowStyle](PmBasicAbiState& state) {
         const auto type = state.ax;
         if (!validTextWindow(type)) {
             throw Error("TXOPEN text-window type is outside 1..19");
@@ -326,6 +401,7 @@ void Pc98ScriptSession::registerNativesText() {
         // WIDTEXT.ASM:346-351: PC-98 debug WID 4 returns before VRAM setup.
         writeVariable(state, "PM2_TX_CURRENT", type);
         if (type == 4) return;
+        loadWindowStyle(state, type);
         patternDrawTarget_ = false;
         writeVariable(state, "PM2_PIC_DRAW_TARGET", 0);
         writeVariable(state, "PM2_PIC_COPY_DEST_VIRTUAL", 0);
@@ -348,6 +424,7 @@ void Pc98ScriptSession::registerNativesText() {
         drawTextFaceFrame(state, type);
         // Original WID_TEXT_OPEN: TKTSTL, then TKTCLR.  The clear must run
         // *after* the background capture and decorated frame rasterization.
+        activateTextStyle(state, type);
         writeVariable(state, "PM2_TX_GLYPH_SIZE", 0);
         writeVariable(state, textKey("GLYPH_COLOR", type),
                       kTextCharacterColors[static_cast<std::size_t>(type)]);
@@ -356,7 +433,7 @@ void Pc98ScriptSession::registerNativesText() {
         clearTextInterior(state, type, false);
         recordTextEvent(ScriptTextEventKind::WindowOpen, state, type);
     });
-    nativeApi_.registerFunction("TXCLOSE", [this](PmBasicAbiState& state) {
+    nativeApi_.registerFunction("TXCLOSE", [this, loadWindowStyle](PmBasicAbiState& state) {
         const auto type = state.ax;
         if (!validTextWindow(type)) {
             throw Error("TXCLOSE text-window type is outside 1..19");
@@ -365,6 +442,7 @@ void Pc98ScriptSession::registerNativesText() {
         // area, so the logical current type remains the closed type.
         writeVariable(state, "PM2_TX_CURRENT", type);
         if (type == 4) return;
+        loadWindowStyle(state, type);
         patternDrawTarget_ = false;
         writeVariable(state, "PM2_PIC_DRAW_TARGET", 0);
         writeVariable(state, "PM2_PIC_COPY_DEST_VIRTUAL", 0);
@@ -700,6 +778,7 @@ void Pc98ScriptSession::registerNativesText() {
     });
     nativeApi_.registerFunction("TXLF", [this, currentTextWindow](PmBasicAbiState& state) {
         const auto type = currentTextWindow(state);
+        if (type == 4) return;
         const auto bufferKey = textKey("BUFFER", type);
         const auto pendingKey = textKey("PENDING", type);
         const auto line = readStringVariable(state, pendingKey);
@@ -709,7 +788,9 @@ void Pc98ScriptSession::registerNativesText() {
         writeStringVariable(state, pendingKey, {});
         recordTextEvent(ScriptTextEventKind::WindowLine, state, type, line);
     });
-    nativeApi_.registerFunction("TXPAUSE", [this, currentTextWindow](PmBasicAbiState& state) {
+    nativeApi_.registerFunction("TXPAUSE", [this](PmBasicAbiState& state) {
+        const auto type = readVariable(state, "PM2_TX_CURRENT");
+        if (type == 4) return;
         if (!closeMushaDirectionPanel(state)) return;
         const bool demoMode = readVariable(state, "WIDTDEMO") == 55;
         const auto demoWaitTicks = static_cast<std::uint16_t>(
@@ -744,7 +825,6 @@ void Pc98ScriptSession::registerNativesText() {
             writeVariable(state, "PM2_VSYNC_MAIN_REMAINING", 0);
             writeVariable(state, "PM2_VSYNC_MAIN_ACTIVE", 0);
         }
-        const auto type = currentTextWindow(state);
         writeVariable(state, "PM2_TX_PAUSE_COUNT",
                       readVariable(state, "PM2_TX_PAUSE_COUNT") + 1);
         if (demoMode) {

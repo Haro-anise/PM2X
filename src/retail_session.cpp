@@ -34,7 +34,8 @@ std::string_view nativeForWait(PendingHostWaitKind kind,
             pendingNative == "ITEMSLCT" || pendingNative == "ITEMST" || pendingNative == "SLCT" ||
             pendingNative == "SLCTX" || pendingNative == "WWMUSYA" || pendingNative == "TXT" ||
             pendingNative == "TXA" || pendingNative == "TXJP" || pendingNative == "TXPOINT" ||
-            pendingNative == "TXGOLD" || pendingNative == "TXS2KETA")
+            pendingNative == "TXGOLD" || pendingNative == "TXS2KETA" ||
+            pendingNative == "PTX" || pendingNative == "PTF")
             return pendingNative;
         if (pendingNative == "__PM2_TEXT_TIMER") return pendingNative;
         return "WAIT1";
@@ -222,8 +223,12 @@ bool RetailSession::advance(std::size_t maxSteps) {
 
 bool RetailSession::advanceAt(std::uint64_t hostTick, std::size_t maxSteps) {
     session_.setHostTick60(hostTick);
+    // IRQs may expire the source timer, but must not overwrite the unpresented
+    // opening raster. F3 only clears source timers, never this host barrier.
+    if (openingFrameAwaitingPresentation()) return true;
     updateSourceTextWaitCursorAt(hostTick);
     if (hostWait_.active()) {
+        (void)interruptClearedSourceTimer();
         const auto& lastResult = session_.lastResult();
         if (hostWait_.kind == PendingHostWaitKind::Timer1 &&
             view_.pendingNative == "PARC" &&
@@ -232,7 +237,7 @@ bool RetailSession::advanceAt(std::uint64_t hostTick, std::size_t maxSteps) {
             if (keyTen.special == 3 || keyTen.special == 4)
                 (void)hostWait_.interrupt(screenContext_.generation);
         }
-        if (!hostWait_.ready(hostTick, screenContext_.generation)) {
+        if (!hostWaitReadyAt(hostTick)) {
             refreshView();
             return true;
         }
@@ -262,6 +267,12 @@ bool RetailSession::advanceAt(std::uint64_t hostTick, std::size_t maxSteps) {
                                           view_.pendingWaitTicks,
                                           false};
                 updateSourceTextWaitCursorAt(hostTick);
+                if (openingPresentationSync_ &&
+                    (view_.currentProgram == "OPENING.TXT" ||
+                     view_.pendingSourceScript == "OPENING.TXT")) {
+                    openingFrameGeneration_ = screenContext_.generation;
+                    return true; // even an already-expired source timer needs a present
+                }
                 // Timer waits with no remaining ticks are not expected to
                 // yield, but tolerate such a source edge without adding an
                 // artificial frame stall.
@@ -368,6 +379,10 @@ bool RetailSession::pumpFrameAt(std::uint64_t hostTick,
                                 std::size_t maxSteps) {
     if (!screenContext_.ownsRetailRuntime()) return false;
 
+    if (openingFrameAwaitingPresentation()) {
+        session_.setHostTick60(hostTick);
+        return false;
+    }
     const auto state = progress();
     if (state.kind == RetailProgressKind::Finished ||
         state.kind == RetailProgressKind::Fault ||
@@ -378,6 +393,22 @@ bool RetailSession::pumpFrameAt(std::uint64_t hostTick,
     if (lastFramePumpGeneration_ == screenContext_.generation &&
         lastFramePumpTick_ && hostTick <= *lastFramePumpTick_) {
         return false;
+    }
+
+    // VRMSCROLL is a foreground loop: TMVSET -> MOV1VR -> TMVEWT.
+    // If presentation is slower than the source clock, resume each elapsed
+    // IRQ boundary instead of discarding all but the final one. Never
+    // fabricate IRQs, skip a MOV1VR, or replay user-input boundaries.
+    const auto sourceTick = session_.lastHostTick60();
+    if (!openingPresentationSync_ &&
+        view_.pendingReason == "OPENING.COM frame pacing" && sourceTick &&
+        hostTick > *sourceTick && hostTick - *sourceTick > 1) {
+        bool updated = false;
+        for (auto tick = *sourceTick + 1; tick < hostTick &&
+             view_.pendingReason == "OPENING.COM frame pacing"; ++tick) {
+            updated = pumpFrameAt(tick, maxSteps) || updated;
+        }
+        return pumpFrameAt(hostTick, maxSteps) || updated;
     }
     lastFramePumpGeneration_ = screenContext_.generation;
     lastFramePumpTick_ = hostTick;
@@ -437,9 +468,10 @@ bool RetailSession::pumpFrameAt(std::uint64_t hostTick,
         return false;
     }
 
+    (void)interruptClearedSourceTimer();
     if ((state.kind == RetailProgressKind::TimedWait ||
          state.kind == RetailProgressKind::MouseButtonWait) &&
-        !hostWait_.ready(hostTick, screenContext_.generation)) {
+        !hostWaitReadyAt(hostTick)) {
         return false;
     }
     (void)advanceAt(hostTick, maxSteps);
@@ -472,14 +504,12 @@ bool RetailSession::acknowledgeUserWait(std::uint64_t generation) {
         session_.setHostNumericVariable("PM2_MSWWAT_DISK_ERROR_RESUME", 1);
         session_.setHostNumericVariable("PM2_MSWWAT_ACTIVE", 0);
         session_.setHostNumericVariable("PM2_MSWWAT_TICK_IN_CYCLE", 0);
-        sourceTextWaitCursorLastTick_.reset();
     }
     if (generation == screenContext_.generation &&
         hostWait_.kind == PendingHostWaitKind::UserAck &&
         view_.pendingNative == "TXPAUSE") {
         session_.setHostNumericVariable("PM2_MSWWAT_ACTIVE", 0);
         session_.setHostNumericVariable("PM2_MSWWAT_TICK_IN_CYCLE", 0);
-        sourceTextWaitCursorLastTick_.reset();
     }
     if (generation == screenContext_.generation &&
         hostWait_.kind == PendingHostWaitKind::UserAck &&
@@ -496,29 +526,53 @@ bool RetailSession::requestOpeningSkip() noexcept {
         return false;
     }
     session_.requestScriptSkip();
+    openingFrameGeneration_.reset();
     if (view_.pendingNative == "PARC" && hostWait_.active()) {
         (void)hostWait_.interrupt(screenContext_.generation);
     }
     return true;
 }
 
+bool RetailSession::interruptClearedSourceTimer() {
+    if ((hostWait_.kind != PendingHostWaitKind::Timer1 &&
+         hostWait_.kind != PendingHostWaitKind::Timer2 &&
+         hostWait_.kind != PendingHostWaitKind::Timer7) || hostWait_.acknowledged ||
+        view_.pendingHostWait != hostWait_.kind)
+        return false;
+    // A deadline cached on yield must not outlive its actual source word,
+    // including when F3 is released between the IRQ and the host pump.
+    return sourceHostTimerRemaining(session_, view_) == 0 &&
+           hostWait_.interrupt(screenContext_.generation);
+}
+
+bool RetailSession::hostWaitReadyAt(std::uint64_t hostTick) const noexcept {
+    if (!hostWait_.active() || hostWait_.generation != screenContext_.generation)
+        return false;
+    if (hostWait_.kind == PendingHostWaitKind::Timer1 ||
+        hostWait_.kind == PendingHostWaitKind::Timer2 ||
+        hostWait_.kind == PendingHostWaitKind::Timer7) {
+        // Source WORD, not a stale host deadline, controls completion after
+        // TMVSTP/CNT, TMVLOD or F3. Explicit key interrupts still work.
+        return hostWait_.acknowledged || sourceHostTimerRemaining(session_, view_) == 0;
+    }
+    return hostWait_.ready(hostTick, screenContext_.generation);
+}
+
 bool RetailSession::setHostKeyPressedAt(Pc98HostKey key, bool pressed,
                                         std::uint64_t hostTick) {
+    // Finish elapsed scroll IRQ boundaries under the old matrix before a
+    // change to F3; applying the new key retroactively would change pacing.
+    if (key == Pc98HostKey::F3 &&
+        view_.pendingReason == "OPENING.COM frame pacing")
+        (void)pumpFrameAt(hostTick);
     const auto previousMouse = session_.hostMouseState();
     const auto previousKeys = session_.sourceKeyTable();
+    // Sample elapsed IRQs with the preceding key matrix. New key state
+    // affects only subsequent source interrupts.
+    session_.setHostTick60(hostTick);
     session_.setHostKeyPressed(key, pressed);
     const auto currentKeys = session_.sourceKeyTable();
-    if (key == Pc98HostKey::F3 && pressed && (currentKeys[4] & 0x40) &&
-        (hostWait_.kind == PendingHostWaitKind::Timer1 ||
-         hostWait_.kind == PendingHostWaitKind::Timer2 ||
-         hostWait_.kind == PendingHostWaitKind::Timer7)) {
-        const auto refreshed = make_game_state_view(session_);
-        if (refreshed.pendingHostWait == hostWait_.kind && refreshed.pendingWaitTicks == 0) {
-            (void)hostWait_.interrupt(screenContext_.generation);
-            (void)advanceAt(hostTick);
-            return true;
-        }
-    }
+    if (key == Pc98HostKey::F3) return true;
     // Do not additionally route the completed developer chord's ESC to
     // the host shell as a Back action. Raw source mouse state is retained.
     if (currentKeys[8] == 0x02 && currentKeys[15] == 0x04 &&
@@ -600,6 +654,9 @@ bool RetailSession::setHostKeyPressedAt(Pc98HostKey key, bool pressed,
         session_.lastResult().detail == "PC-98 timer/key poll") {
         const auto keyTen = session_.readKeyTen();
         if (keyTen.special == 3 || keyTen.special == 4) {
+            // Explicit source PLUS/ESC can interrupt a display wait; preserve
+            // even a press/release occurring in the same SDL event batch.
+            openingFrameGeneration_.reset();
             (void)advanceAt(hostTick);
             return true;
         }
@@ -624,6 +681,7 @@ bool RetailSession::setHostKeyPressedAt(Pc98HostKey key, bool pressed,
 
 bool RetailSession::setHostMouseButtonsAt(bool leftDown, bool rightDown,
                                           std::uint64_t hostTick) {
+    session_.setHostTick60(hostTick);
     const auto previousMouse = session_.hostMouseState();
     session_.setHostMouseButtons(leftDown, rightDown);
     if (!leftDown && !rightDown) releaseSourceSelectorDrag();
@@ -634,7 +692,7 @@ bool RetailSession::setHostMouseButtonsAt(bool leftDown, bool rightDown,
         const auto& mouse = session_.hostMouseState();
         if (((leftDown && !previousMouse.physicalLeftDown) ||
              (rightDown && !previousMouse.physicalRightDown)) &&
-            Pc98MushaDirectionLayout::hitTestPixel(mouse.x, mouse.y) != 0)
+            Pc98MushaDirectionLayout::hitTestSourceCursor(mouse.x, mouse.y) != 0)
             (void)advanceAt(hostTick);
         return true;
     }
@@ -701,7 +759,7 @@ void RetailSession::commitHardBoundary(HostScreenOwner nextBase,
     battleReturnPending_ = false;
     battleScriptsLoadedAtEntry_ = session_.scriptsLoaded();
     observedMushaPresentationSerial_ = session_.mushaPresentationSerial();
-    sourceTextWaitCursorLastTick_.reset();
+    openingFrameGeneration_.reset();
     lastFramePumpTick_.reset();
     lastFramePumpGeneration_ = screenContext_.generation;
     refreshView();
@@ -733,38 +791,26 @@ void RetailSession::updateSourceTextWaitCursorAt(std::uint64_t hostTick) {
     if (hostWait_.acknowledged || (!txPauseIsWaiting && !diskErrorIsWaiting)) {
         session_.setHostNumericVariable("PM2_MSWWAT_ACTIVE", 0);
         session_.setHostNumericVariable("PM2_MSWWAT_TICK_IN_CYCLE", 0);
-        sourceTextWaitCursorLastTick_.reset();
         return;
     }
 
-    auto tickInCycle = std::clamp(
-        session_.runtime().variable("PM2_MSWWAT_TICK_IN_CYCLE"), 0, 19);
+    (void)hostTick;
+    auto remaining = session_.runtime().variable("PM2_VSYNC_MAIN_REMAINING");
     if (session_.runtime().variable("PM2_MSWWAT_ACTIVE") == 0) {
-        tickInCycle = 0;
-        sourceTextWaitCursorLastTick_ = hostTick;
-    } else if (!sourceTextWaitCursorLastTick_) {
-        // A restored source checkpoint carries the phase. Start measuring
-        // subsequent host ticks from the checkpoint's new clock origin.
-        sourceTextWaitCursorLastTick_ = hostTick;
-    } else if (hostTick > *sourceTextWaitCursorLastTick_) {
-        const auto elapsed = (hostTick - *sourceTextWaitCursorLastTick_) % 40U;
-        const auto elapsedTotal =
-            static_cast<std::uint64_t>(tickInCycle) + elapsed;
-        const auto toggles = elapsedTotal / 20U;
-        tickInCycle = static_cast<int>(elapsedTotal % 20U);
-        if ((toggles & 1U) != 0U) {
-            const int phase = session_.runtime().variable("PM2_MSWWAT_PHASE") != 0;
-            session_.setHostNumericVariable("PM2_MSWWAT_PHASE", phase ? 0 : 1);
-        }
-        sourceTextWaitCursorLastTick_ = hostTick;
+        // VMUSCR2::MSWWAT calls TMVCNT before arming VSYNCC.
+        session_.resumeSourceTimer();
+        remaining = 20;
+    } else if (remaining == 0) {
+        const int phase = session_.runtime().variable("PM2_MSWWAT_PHASE") != 0;
+        session_.setHostNumericVariable("PM2_MSWWAT_PHASE", phase ? 0 : 1);
+        remaining = 20;
     }
     session_.setHostNumericVariable("PM2_MSWWAT_ACTIVE", 1);
-    session_.setHostNumericVariable("PM2_MSWWAT_TICK_IN_CYCLE", tickInCycle);
-    // MSWWAT sets the shared VSYNCC at entry and at each phase change.
-    // Leave its residual value intact on acknowledgement (source does not
-    // clear it). Host frame batching approximates intermediate polling.
-    session_.setHostNumericVariable("PM2_VSYNC_MAIN_REMAINING", 20 - tickInCycle);
-    session_.setHostNumericVariable("PM2_VSYNC_MAIN_ACTIVE", 1);
+    session_.setHostNumericVariable("PM2_MSWWAT_TICK_IN_CYCLE", 20 - std::clamp(remaining, 0, 20));
+    // Foreground polling consumes the real VSYNCC word and re-arms only on
+    // entry/expiration; F3 may shorten a blink, but never acknowledges it.
+    session_.setHostNumericVariable("PM2_VSYNC_MAIN_REMAINING", remaining);
+    session_.setHostNumericVariable("PM2_VSYNC_MAIN_ACTIVE", remaining != 0);
 }
 
 std::pair<int, int> RetailSession::sourceTextWaitCursorOrigin() const noexcept {

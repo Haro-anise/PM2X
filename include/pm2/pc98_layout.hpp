@@ -1071,6 +1071,13 @@ struct Pc98MushaDirectionLayout {
     inline static constexpr int widthBytes = 4;
     inline static constexpr int heightScanlines = 32;
 
+    // MSCMV2 applies ADJMOV before ADJUSR converts X to bytes.
+    static constexpr int hitTestSourceCursor(int xPixel, int yScanline) noexcept {
+        if (xPixel < 0 || yScanline < 0 || xPixel >= 640 || yScanline >= 400)
+            return 0;
+        return hitTestPixel(std::min(xPixel, 608), std::min(yScanline, 368));
+    }
+
     // 0=no direction; 1=up,2=down,3=left,4=right,5=camp.
     static constexpr int hitTestPixel(int xPixel, int yScanline) noexcept {
         if (xPixel < 0 || yScanline < 0 || xPixel >= 640 || yScanline >= 400)

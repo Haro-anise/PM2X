@@ -108,6 +108,13 @@ public:
 
     void setKeyPressed(Pc98HostKey key, bool pressed) noexcept;
     void clearKeys() noexcept;
+    [[nodiscard]] bool hostKeyPressed(Pc98HostKey key) const noexcept {
+        const auto i = static_cast<std::size_t>(key);
+        return i < pressed_.size() && pressed_[i];
+    }
+    [[nodiscard]] Pc98MouseButtons hostPhysicalButtons() const noexcept {
+        return {hostPhysicalLeftDown_, hostPhysicalRightDown_};
+    }
     void startKeyboard() noexcept;
     void stopKeyboard() noexcept { keyboardScanningEnabled_ = false; }
     void setStopKeyEnabled(bool enabled) noexcept { stopKeyEnabled_ = enabled; }
@@ -130,6 +137,10 @@ public:
     void setMouseArea(int minX, int minY, int maxX, int maxY) noexcept;
     void setKeyboardMouseEnabled(bool enabled) noexcept;
     void advanceSourceTick() noexcept;
+    // VMOUSE MOUSE_BTN_DELAY uses VSYNC6, not a host elapsed-time deadline.
+    std::uint16_t buttonDelayTimer() const noexcept { return buttonDelayTimer_; }
+    void setButtonDelayTimer(std::uint16_t ticks) noexcept { buttonDelayTimer_ = ticks; }
+    void advanceKeyboardMouseIrq() noexcept;
 
     [[nodiscard]] const Pc98MouseState& mouseState() const noexcept {
         return mouseState_;
@@ -171,8 +182,7 @@ private:
     int minY_{};
     int maxX_{639};
     int maxY_{399};
-    std::uint64_t sourceTick_{};
-    std::uint64_t delayedButtonChangeTick_{};
+    std::uint16_t buttonDelayTimer_{};
     Pc98MouseButtons delayedButtonInput_{};
     bool latchedLeftDown_{};
     bool latchedRightDown_{};

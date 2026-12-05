@@ -174,7 +174,11 @@ int initialRetailFocus(const PM2GameStateView& view,
         preferred = view.command.selected;
     } else if (view.pendingInput == PendingInputKind::Dialog ||
                view.pendingInput == PendingInputKind::SaveLoad) {
-        preferred = view.pendingNative == "WWMUSYA" ? 0 : view.pendingSelection;
+        // WIDGAMEN starts at color, but after real user input the live
+        // selector, not the previous audio ISLCT, owns display focus.
+        preferred = view.startupSelector == Pc98StartupSelectorKind::Display
+            ? (view.sourceSelectorFocusLive ? view.sourceSelectorFocusedOption : 0)
+            : view.pendingNative == "WWMUSYA" ? 0 : view.pendingSelection;
     }
     if (const auto* target = find_focus_target(snapshot.focus_targets, preferred);
         target != nullptr && target->enabled) {

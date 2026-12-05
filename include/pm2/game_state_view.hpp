@@ -143,6 +143,8 @@ struct PM2GameStateView {
 };
 
 PM2GameStateView make_game_state_view(const Pc98ScriptSession& session);
+std::uint64_t sourceHostTimerRemaining(const Pc98ScriptSession& session,
+                                       const PM2GameStateView& view);
 std::string toString(PendingInputKind kind);
 std::string toString(PendingHostWaitKind kind);
 

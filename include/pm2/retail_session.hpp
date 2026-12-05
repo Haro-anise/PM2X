@@ -51,6 +51,16 @@ public:
     // One automatic VM continuation per host tick. Input and acknowledgement
     // yields remain owned by the source UI and are never submitted here.
     bool pumpFrameAt(std::uint64_t hostTick, std::size_t maxSteps = 250000);
+    // SDL frontends opt in; headless source/IRQ audits retain their original clock.
+    void enableOpeningPresentationSync() noexcept {
+        openingPresentationSync_ = true;
+        session_.setOpeningPresentationSync(true);
+    }
+    [[nodiscard]] bool openingFrameAwaitingPresentation() const noexcept {
+        return openingFrameGeneration_ && *openingFrameGeneration_ == screenContext_.generation;
+    }
+    // Call only after the current retail frame has actually been submitted.
+    void notifyFramePresented() noexcept { openingFrameGeneration_.reset(); }
     [[nodiscard]] RetailProgressState progress() const;
     // A completed retail-owned session is terminal; a cancelled startup load
     // returns ownership to the shell and is not an application exit.
@@ -96,8 +106,13 @@ public:
     // from source waits and active high-level input surfaces; low-level VRAM
     // save/restore remains outside this host overlay.
     [[nodiscard]] bool sourceMouseCursorVisible() const noexcept {
-        return session_.runtime().variable("PM2_SOURCE_MOUSE_CURSOR_ACTIVE") != 0 ||
-               view_.pendingInput != PendingInputKind::None;
+        const bool active = session_.runtime().variable("PM2_SOURCE_MOUSE_CURSOR_ACTIVE") != 0;
+        // In RPG direction mode MSCSTS/MUSFLG owns pointer visibility.
+        if (session_.runtime().variable("FLAG_DIRSL_OPEN") != 0 &&
+            (view_.pendingInput == PendingInputKind::MushaField ||
+             view_.pendingInput == PendingInputKind::None))
+            return active;
+        return active || view_.pendingInput != PendingInputKind::None;
     }
     [[nodiscard]] bool sourceTextWaitCursorVisible() const noexcept {
         const auto& last = session_.lastResult();
@@ -128,8 +143,10 @@ private:
     void rehydrateHostWait(std::uint64_t hostTick);
     void refreshView();
     void synchronizeBattleOwner();
+    bool hostWaitReadyAt(std::uint64_t hostTick) const noexcept;
     void updateSourceTextWaitCursorAt(std::uint64_t hostTick);
     bool pollSourceUserWaitMouse();
+    bool interruptClearedSourceTimer();
     void commitHardBoundary(HostScreenOwner nextBase, std::uint64_t hostTick);
 
     std::filesystem::path pc98Root_;
@@ -151,7 +168,8 @@ private:
     bool battleReturnPending_{};
     std::size_t battleScriptsLoadedAtEntry_{};
     std::uint64_t observedMushaPresentationSerial_{};
-    std::optional<std::uint64_t> sourceTextWaitCursorLastTick_;
+    bool openingPresentationSync_{};
+    std::optional<std::uint64_t> openingFrameGeneration_;
     std::optional<std::uint64_t> lastFramePumpTick_;
     std::uint64_t lastFramePumpGeneration_{};
 };

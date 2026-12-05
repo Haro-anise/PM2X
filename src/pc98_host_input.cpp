@@ -276,7 +276,12 @@ void Pc98HostInput::clampPosition() noexcept {
 }
 
 void Pc98HostInput::advanceSourceTick() noexcept {
-    ++sourceTick_;
+    if (buttonDelayTimer_ > 0) --buttonDelayTimer_;
+    if ((keyTable_[4] & 0x40U) != 0) buttonDelayTimer_ = 0;
+    advanceKeyboardMouseIrq();
+}
+
+void Pc98HostInput::advanceKeyboardMouseIrq() noexcept {
     // VKYLC KEYMUS copies KYDRX/Y even when V98KEYMUS skips mouse emulation.
     sampledKeyboardDirectionX_ = keyboardDirectionX_;
     sampledKeyboardDirectionY_ = keyboardDirectionY_;
@@ -307,10 +312,10 @@ Pc98MouseButtons Pc98HostInput::delayMouseButtons(
         raw.rightDown != delayedButtonInput_.rightDown) {
         haveDelayedButtonInput_ = true;
         delayedButtonInput_ = raw;
-        delayedButtonChangeTick_ = sourceTick_;
+        buttonDelayTimer_ = 60;
         return raw;
     }
-    if (sourceTick_ - delayedButtonChangeTick_ < 60) return {};
+    if (buttonDelayTimer_ != 0) return {};
     return raw;
 }
 

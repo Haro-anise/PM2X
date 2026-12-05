@@ -107,8 +107,20 @@ void Pc98ScriptSession::observeNativeInvocation(
 }
 
 void Pc98ScriptSession::enableDeveloperShops() {
-    developerShopsEnabled_ = true;
-    runtime_.setVariable("IDBG[5]", 1);
+    setDeveloperShopsEnabled(true);
+}
+
+void Pc98ScriptSession::setDeveloperShopsEnabled(bool enabled) {
+    if (developerShopsEnabled_ == enabled) return;
+    developerShopsEnabled_ = enabled;
+    if (enabled) {
+        developerShopsOwnsLatch_ = runtime_.variable("IDBG[5]") == 0;
+        if (developerShopsOwnsLatch_) runtime_.setVariable("IDBG[5]", 1);
+    } else {
+        if (developerShopsOwnsLatch_ && runtime_.variable("IDBG[5]") == 1)
+            runtime_.setVariable("IDBG[5]", 0);
+        developerShopsOwnsLatch_ = false;
+    }
 }
 
 void Pc98ScriptSession::start(std::string entry) {
@@ -117,6 +129,7 @@ void Pc98ScriptSession::start(std::string entry) {
     latestScriptTextBufferBytes_.clear();
     childRuntime_.reset();
     runtime_.resetState();
+    developerShopsOwnsLatch_ = developerShopsEnabled_;
     if (developerShopsEnabled_) runtime_.setVariable("IDBG[5]", 1);
 
     // Retail KS2TBL.ASM initializes FLAGEXIT DW 0.  BBC_END later sets it;
@@ -165,7 +178,7 @@ void Pc98ScriptSession::start(std::string entry) {
     keyAnyWaitPhase_ = KeyAnyWaitPhase::None;
     pendingBbloopMainLoopRestart_.reset();
     retailRng_.reset();
-    rngSourceClock_.reset();
+    tickScheduler_.start();
     hostTick60_.reset();
     iconSearchNext_ = 0;
     scriptsLoaded_ = 0;
@@ -254,100 +267,159 @@ std::optional<std::string> Pc98ScriptSession::parentVisualTextAt(
     return guestBuffers_.visualTextAt(segment, offset);
 }
 
+namespace {
+struct TimerWordBinding {
+    std::size_t index;
+    const char* remaining;
+    const char* active;
+};
+constexpr TimerWordBinding sourceTimerBindings[] = {
+    {0, "PM2_VSYNC_MAIN_REMAINING", "PM2_VSYNC_MAIN_ACTIVE"},
+    {1, "PM2_TIMER1_REMAINING", "PM2_TIMER1_ACTIVE"},
+    {2, "PM2_TIMER2_REMAINING", "PM2_TIMER2_ACTIVE"},
+    {3, "PM2_TIMER4_REMAINING", "PM2_TIMER4_ACTIVE"},
+    {6, "PM2_TIMER7_REMAINING", "PM2_TIMER7_ACTIVE"},
+};
+constexpr TimerWordBinding timer8Mirrors[] = {
+    {7, "PM2_MUSHA_SHIFT_WAIT", "PM2_MUSHA_SHIFT_WAIT_ACTIVE"},
+    {7, "PM2_MUSHA_SELECT_WAIT", "PM2_MUSHA_SELECT_WAIT_ACTIVE"},
+    {7, "PM2_MUSHA_CAMP_WAIT", "PM2_MUSHA_CAMP_WAIT_ACTIVE"},
+};
+bool isTimer8Mirror(std::string_view name) noexcept {
+    for (const auto& binding : timer8Mirrors)
+        if (name == binding.remaining) return true;
+    return false;
+}
+} // namespace
+
+void Pc98ScriptSession::importSourceTimerWords() noexcept {
+    for (const auto& binding : sourceTimerBindings)
+        tickScheduler_.setCounter(binding.index,
+            static_cast<std::uint16_t>(runtime_.variable(binding.remaining)));
+    tickScheduler_.setCounter(4, static_cast<std::uint16_t>(mushaRuntime_.state().remaining_time));
+    tickScheduler_.setCounter(5, hostInput_.buttonDelayTimer());
+    tickScheduler_.setCounter(7, mushaRuntime_.timer8());
+}
+
+void Pc98ScriptSession::projectSourceTimerWords() noexcept {
+    // The VM bindings are the legacy storage at foreground boundaries;
+    // TMINT performs exactly one mutation of each WORD before projection.
+    for (const auto& binding : sourceTimerBindings) {
+        const auto remaining = tickScheduler_.counter(binding.index);
+        if (runtime_.variable(binding.remaining) != remaining)
+            runtime_.setVariable(binding.remaining, remaining);
+        if (runtime_.variable(binding.active) != (remaining != 0))
+            runtime_.setVariable(binding.active, remaining != 0);
+    }
+    hostInput_.setButtonDelayTimer(tickScheduler_.counter(5));
+    mushaRuntime_.projectSourceTimers(tickScheduler_.counter(4),
+        tickScheduler_.counter(7), tickScheduler_.tick());
+    for (const auto& binding : timer8Mirrors) {
+        const auto remaining = tickScheduler_.counter(7);
+        if (runtime_.variable(binding.remaining) != remaining)
+            runtime_.setVariable(binding.remaining, remaining);
+        // These ACTIVE words describe the individual native phase, not the
+        // timer itself. Do not activate unrelated phases when VSYNC8 is set.
+        if (remaining == 0 && runtime_.variable(binding.active) != 0)
+            runtime_.setVariable(binding.active, 0);
+    }
+    if (runtime_.variable("PM2_WIDDDEMO_WAIT_ACTIVE") != 0)
+        runtime_.setVariable("PM2_WIDDDEMO_WAIT_REMAINING", tickScheduler_.counter(0));
+}
+
+void Pc98ScriptSession::advanceSourceMusicInterrupt() noexcept {
+    // DMUSIC INTMUS executes after INTPLT, independent of PCM queue timing.
+    const auto fade = static_cast<std::uint16_t>(runtime_.variable("FOUT_TIMER"));
+    if (fade == 0) return;
+    runtime_.setVariable("FOUT_TIMER", fade - 1);
+    audio_.fadeTicksRemaining = fade - 1;
+    if (fade == 1 && (runtime_.variable("FLAG_MIDI_ENABLE") == 1 ||
+                      runtime_.variable("FLAG_FM_ENABLE") == 1)) {
+        audio_.command = RetailAudioCommandKind::Stop;
+        audio_.currentNumber = -1;
+        audio_.currentResource.clear();
+        audio_.playing = false;
+        audio_.fading = false;
+        ++audio_.serial;
+        pendingAudioCommands_.push_back(audio_);
+        runtime_.setVariable("PM2_AUDIO_SERIAL", static_cast<std::int32_t>(audio_.serial & 0x7fffffffULL));
+        runtime_.setVariable("PM2_AUDIO_COMMAND", static_cast<std::int32_t>(audio_.command));
+        runtime_.setVariable("PM2_AUDIO_NUMBER", -1);
+        runtime_.setVariable("PM2_AUDIO_PLAYING", 0);
+        runtime_.setVariable("PM2_AUDIO_FADING", 0);
+        runtime_.setStringVariable("PM2_AUDIO_RESOURCE", {});
+    }
+}
+
+void Pc98ScriptSession::advanceSourceInterrupt() noexcept {
+    importSourceTimerWords();
+    tickScheduler_.setKeyTable(hostInput_.keyTable());
+    tickScheduler_.setPaletteInterrupt(runtime_.variable("PM2_PC98_PALETTE_IRQ_ATTACHED") == 1);
+    const auto& events = tickScheduler_.advance();
+    if (events.empty()) return;
+    projectSourceTimerWords();
+    // The disabled ASM jump-set entry points have no translated production
+    // caller. The model still preserves the J==1 branch's callback bypass.
+    if (events.back() == Pc98TickEvent::Jump) return;
+    // pmdvrt is not a game-thread callback in the host audio backend.
+    // F3 clear has already been applied by TMINT, before KEYMUS.
+    hostInput_.advanceKeyboardMouseIrq();
+    advanceVideoEffectSourceTick();
+    advanceSourceMusicInterrupt();
+    // MSWWAT's foreground loop re-arms the shared VSYNCC at each expiry.
+    // Replay these boundaries even when the host batches several IRQs.
+    if (runtime_.variable("PM2_MSWWAT_ACTIVE") != 0) {
+        auto remaining = tickScheduler_.counter(0);
+        if (remaining == 0) {
+            runtime_.setVariable("PM2_MSWWAT_PHASE",
+                runtime_.variable("PM2_MSWWAT_PHASE") == 0 ? 1 : 0);
+            tickScheduler_.setCounter(0, 20);
+            runtime_.setVariable("PM2_VSYNC_MAIN_REMAINING", 20);
+            runtime_.setVariable("PM2_VSYNC_MAIN_ACTIVE", 1);
+            remaining = 20;
+        }
+        runtime_.setVariable("PM2_MSWWAT_TICK_IN_CYCLE",
+            20 - std::clamp<int>(remaining, 0, 20));
+    }
+    if (interactive_ && runtime_.variable("WIDDDEMO") == 55 &&
+        runtime_.variable("PM2_WIDDDEMO_WAIT_ACTIVE") != 0 &&
+        mushaRuntime_.active() && mushaRuntime_.state().rpg_mode &&
+        mushaRuntime_.state().remaining_time == 0 &&
+        !mushaRuntime_.waitingForMovementInput() && !mushaRuntime_.state().walk_vram_flag) {
+        // Only the outer phase-zero MAP_MOVE_LOOP can preempt a new read.
+        runtime_.setVariable("PM2_WIDDDEMO_WAIT_ACTIVE", 0);
+        runtime_.setVariable("PM2_WIDDDEMO_WAIT_REMAINING", 2);
+    }
+}
+
 void Pc98ScriptSession::setHostTick60(std::uint64_t tick) noexcept {
-    if (!hostTick60_) {
-        // The first caller-supplied source time is a timer-origin count in a
-        // fresh session (so a deterministic tick=201 means VSYNCR=201), not
-        // wall-clock seconds.
-        rngSourceClock_.advance(tick);
-    }
-    // A stale host sample must not move the monotonic origin backwards.
+    // Legacy API name; production uses PC-98 GDC cadence, test hosts may
+    // supply a deterministic nominal-60 clock. Never use presentation FPS.
     if (hostTick60_ && tick < *hostTick60_) return;
-    if (hostTick60_ && tick > *hostTick60_) {
+    if (!hostTick60_) {
+        tickScheduler_.establishOrigin(tick);
+        // First sample describes the already elapsed origin, not replay of
+        // palette/audio/key callbacks (stage1_rng_replay contract).
+        mushaRuntime_.projectSourceTimers(static_cast<std::uint16_t>(mushaRuntime_.state().remaining_time),
+            mushaRuntime_.timer8(), tickScheduler_.tick());
+    } else if (tickScheduler_.running()) {
         const auto elapsed = tick - *hostTick60_;
-        if (interactive_) {
-            // V98TIMER.ASM:713-744 decrements nonzero words, not ACTIVE flags.
-            // The flag is a derived UI/checkpoint mirror, never a clock gate.
-            const auto advanceTimer = [this, elapsed](const char* remainingName,
-                                                      const char* activeName) {
-                const auto remaining = std::max<std::int32_t>(
-                    0, runtime_.variable(remainingName));
-                const auto next = remaining - static_cast<std::int32_t>(
-                    std::min<std::uint64_t>(elapsed, remaining));
-                if (next != remaining) runtime_.setVariable(remainingName, next);
-                const auto active = next > 0 ? 1 : 0;
-                if (runtime_.variable(activeName) != active)
-                    runtime_.setVariable(activeName, active);
-            };
-            // No VM commands run within this elapsed-host-tick batch.
-            advanceTimer("PM2_TIMER1_REMAINING", "PM2_TIMER1_ACTIVE");
-            advanceTimer("PM2_TIMER2_REMAINING", "PM2_TIMER2_ACTIVE");
-            advanceTimer("PM2_TIMER7_REMAINING", "PM2_TIMER7_ACTIVE");
-            advanceTimer("PM2_VSYNC_MAIN_REMAINING", "PM2_VSYNC_MAIN_ACTIVE");
-            advanceTimer("PM2_MUSHA_SHIFT_WAIT", "PM2_MUSHA_SHIFT_WAIT_ACTIVE");
-            advanceTimer("PM2_MUSHA_SELECT_WAIT", "PM2_MUSHA_SELECT_WAIT_ACTIVE");
-            advanceTimer("PM2_MUSHA_CAMP_WAIT", "PM2_MUSHA_CAMP_WAIT_ACTIVE");
-        }
-        rngSourceClock_.advance(elapsed);
-        // Each host 60 Hz tick is one PC-98 source timer interrupt.  Repeated
-        // frames at the same tick therefore cannot advance an effect.
-        for (std::uint64_t n = 0; n < elapsed; ++n) {
-            advanceVideoEffectSourceTick();
-            // V98TIMER calls INTMUS after the palette IRQ. The source
-            // fade deadline is independent of host PCM queue consumption.
-            const auto fade = runtime_.variable("FOUT_TIMER");
-            if (fade > 0) {
-                runtime_.setVariable("FOUT_TIMER", fade - 1);
-                audio_.fadeTicksRemaining = static_cast<unsigned>(fade - 1);
-                if (fade == 1 && (runtime_.variable("FLAG_MIDI_ENABLE") == 1 ||
-                                  runtime_.variable("FLAG_FM_ENABLE") == 1)) {
-                    audio_.command = RetailAudioCommandKind::Stop;
-                    audio_.currentNumber = -1;
-                    audio_.currentResource.clear();
-                    audio_.playing = false;
-                    audio_.fading = false;
-                    ++audio_.serial;
-                    pendingAudioCommands_.push_back(audio_);
-                    runtime_.setVariable("PM2_AUDIO_SERIAL", static_cast<std::int32_t>(audio_.serial & 0x7fffffffULL));
-                    runtime_.setVariable("PM2_AUDIO_COMMAND", static_cast<std::int32_t>(audio_.command));
-                    runtime_.setVariable("PM2_AUDIO_NUMBER", -1);
-                    runtime_.setVariable("PM2_AUDIO_PLAYING", 0);
-                    runtime_.setVariable("PM2_AUDIO_FADING", 0);
-                    runtime_.setStringVariable("PM2_AUDIO_RESOURCE", {});
-                }
-            }
-        }
+        for (std::uint64_t n = 0; n < elapsed; ++n) advanceSourceInterrupt();
     }
-    if (interactive_ && hostTick60_ && tick > *hostTick60_) {
-        const auto elapsed = std::min<std::uint64_t>(
-            tick - *hostTick60_,
-            static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()));
-        if (runtime_.variable("WIDDDEMO") == 55 &&
-            runtime_.variable("PM2_WIDDDEMO_WAIT_ACTIVE") != 0 &&
-            mushaRuntime_.active() && mushaRuntime_.state().rpg_mode) {
-            const auto fieldRemaining = std::max<std::int32_t>(
-                0, mushaRuntime_.state().remaining_time);
-            if (fieldRemaining == 0 || elapsed >=
-                    static_cast<std::uint64_t>(fieldRemaining)) {
-                // VIEWMAP checks its walk timeout before asking WIDDIRSL_RD.
-                runtime_.setVariable("PM2_WIDDDEMO_WAIT_ACTIVE", 0);
-                runtime_.setVariable("PM2_WIDDDEMO_WAIT_REMAINING", 2);
-            } else {
-                const auto remaining = std::max<std::int32_t>(
-                    0, runtime_.variable("PM2_WIDDDEMO_WAIT_REMAINING"));
-                const auto elapsedTicks = static_cast<std::int32_t>(
-                    std::min<std::uint64_t>(
-                        elapsed, static_cast<std::uint64_t>(
-                            std::numeric_limits<std::int32_t>::max())));
-                runtime_.setVariable("PM2_WIDDDEMO_WAIT_REMAINING",
-                                     std::max<std::int32_t>(
-                                         0, remaining - elapsedTicks));
-            }
-        }
-    }
-    mushaRuntime_.advance_clock(tick);
+    // Always consume host time while stopped. Resume never replays missed IRQs.
     hostTick60_ = tick;
-    wwMushaAdapter_.set_host_tick(tick);
+    wwMushaAdapter_.set_host_tick(tickScheduler_.tick());
+}
+
+void Pc98ScriptSession::saveSourceTimerValues() noexcept {
+    importSourceTimerWords();
+    tickScheduler_.saveValues();
+}
+
+void Pc98ScriptSession::loadSourceTimerValues() noexcept {
+    importSourceTimerWords(); // keep current VSYNC8, which TMVLOD excludes
+    tickScheduler_.loadValues();
+    projectSourceTimerWords();
 }
 
 void Pc98ScriptSession::setHostKeyPressed(Pc98HostKey key,
@@ -356,25 +428,25 @@ void Pc98ScriptSession::setHostKeyPressed(Pc98HostKey key,
     const auto& keys = hostInput_.keyTable();
     tickScheduler_.setKeyTable(keys);
     if (!hostInput_.keyboardScanningEnabled()) return;
+    // V98KEYBO KEYINT_EXIT also clears the same timer words immediately,
+    // not only at the next TMINT. Never inject PLUS or acknowledge a wait.
+    if ((keys[4] & 0x40U) != 0U) clearSourceWaitTimers();
     // V98KEYBO.ASM:353-365. The first three exact matrix bytes arm
     // STOP; ESC + keypad divide in addition unlocks the developer shops.
     // A release IRQ does not clear the latched IDBG word.
     if (keys[8] == 0x02 && keys[15] == 0x04 && keys[5] == 0x02) {
         hostInput_.setStopKeyEnabled(true);
-        if (keys[0] == 0x01 && keys[1] == 0x10)
+        if (keys[0] == 0x01 && keys[1] == 0x10) {
             runtime_.setVariable("IDBG[5]", 1);
+            developerShopsOwnsLatch_ = false; // original keyboard unlock owns the latch
+        }
     }
-    if ((keys[4] & 0x40) != 0) clearSourceWaitTimers();
 }
 
 void Pc98ScriptSession::clearSourceWaitTimers() noexcept {
-    // V98TMVCLR clears VSYNCC/2/3/4/6/7, not VSYNCR (RNG).
-    for (const auto* name : {"PM2_VSYNC_MAIN_REMAINING", "PM2_VSYNC_MAIN_ACTIVE",
-                             "PM2_TIMER1_REMAINING", "PM2_TIMER1_ACTIVE",
-                             "PM2_TIMER2_REMAINING", "PM2_TIMER2_ACTIVE",
-                             "PM2_TIMER7_REMAINING", "PM2_TIMER7_ACTIVE"})
-        runtime_.setVariable(name, 0);
-    for (auto index : {0U, 1U, 2U, 3U, 5U, 6U}) tickScheduler_.setCounter(index, 0);
+    importSourceTimerWords();
+    tickScheduler_.clearWaitTimers();
+    projectSourceTimerWords();
 }
 
 void Pc98ScriptSession::clearHostKeys() noexcept {
@@ -930,17 +1002,24 @@ void Pc98ScriptSession::advanceInterruptEfcPaletteTransition() noexcept {
 }
 
 void Pc98ScriptSession::advanceVideoEffectSourceTick() noexcept {
-    (void)tickScheduler_.advance();
-    // V98TIMER.ASM:770-772 repeats the clear while F3 is held.
-    if ((hostInput_.keyTable()[4] & 0x40) != 0) clearSourceWaitTimers();
-    hostInput_.advanceSourceTick();
     const auto effectAtTickStart = videoEffects_.state();
     const bool asynchronousPaletteEffect = effectAtTickStart.active &&
         effectAtTickStart.selector >= 20 && effectAtTickStart.selector <= 23;
-    if (!asynchronousPaletteEffect) videoEffects_.advanceSourceTick();
+    if (!asynchronousPaletteEffect) {
+        // Synchronous EFC DSPWAIT uses the same VSYNCC word as text and
+        // scroll, including TMINT's F3 clear. Do not run a second countdown.
+        const bool synchronousPaletteWait = effectAtTickStart.active &&
+            lastResult_.nativeCall && lastResult_.nativeCall->name == "EFC" &&
+            lastResult_.detail == "EFC source timer wait";
+        videoEffects_.advanceSourceTick(!synchronousPaletteWait);
+        if (synchronousPaletteWait) {
+            videoEffects_.setWaitTicks(std::max(0, runtime_.variable(
+                "PM2_VSYNC_MAIN_REMAINING")));
+        }
+    }
 
     const bool paletteInterruptAttached =
-        runtime_.variable("PM2_PC98_PALETTE_IRQ_ATTACHED") != 0;
+        runtime_.variable("PM2_PC98_PALETTE_IRQ_ATTACHED") == 1;
     bool p10OddCountExit = false;
     if (paletteInterruptAttached) {
         // INTPLT invokes C1SETCLR for hardware codes 11 and 5..7.
@@ -1170,6 +1249,7 @@ void Pc98ScriptSession::processNameInChild(PmBasicAbiState& state) {
 
 void Pc98ScriptSession::initializeTextPresentation() {
     runtime_.setVariable("PM2_TX_CURRENT", 1);
+    runtime_.setVariable("PM2_TX_STYLE_CURRENT", 1);
     runtime_.setVariable("PM2_TX_BUFFER_SIZE_MODE", 0);
     runtime_.setVariable("PM2_TX_BUFFER_CAPACITY", 65500);
     // KOSO4/WIDTEXT.ASM's 19 retail text styles all declare CHR_SIZE=0.
@@ -1233,7 +1313,17 @@ void Pc98ScriptSession::initializeTextPresentation() {
         runtime_.setVariable(textKey("FACE_Y", id), face.y);
         runtime_.setVariable(textKey("FACE_WIDTH", id), face.widthBytes);
         runtime_.setVariable(textKey("FACE_HEIGHT", id), face.height);
-        runtime_.setVariable(textKey("FACE_BACKUP", id), face.backup ? 1 : 0);
+        // Exact WIDTEXT WINDOW_STYLE face flag and backup anchors (not
+        // always face origin minus a constant, e.g. inactive face styles).
+        static constexpr std::array<int,20> backupX{0,38,3,63,0,1,1,38,1,49,38,63,0,3,3,63,12,61,1,1};
+        static constexpr std::array<int,20> backupY{0,267,160,262,0,1,1,267,1,282,267,262,0,30,160,262,234,234,1,1};
+        runtime_.setVariable(textKey("FACE_BACKUP", id), id == 17 ? 2 : face.backup ? 1 : 0);
+        runtime_.setVariable(textKey("FACE_BACKUP_X", id), backupX[type]);
+        runtime_.setVariable(textKey("FACE_BACKUP_Y", id), backupY[type]);
+        for (const auto* field : {"X", "Y", "FACE", "FACE_X", "FACE_Y", "FACE_WIDTH",
+                                  "FACE_HEIGHT", "FACE_BACKUP", "FACE_BACKUP_X", "FACE_BACKUP_Y", "WIDTH"})
+            runtime_.setVariable(textKey(std::string("RESIDENT_") + field, id),
+                                 runtime_.variable(textKey(field, id)));
         runtime_.setVariable(textKey("COLUMNS", id), defaults.columns);
         runtime_.setVariable(textKey("ROWS", id), defaults.rows);
         const auto cursor = textCursorDefault(id, defaults);
@@ -2065,6 +2155,12 @@ void Pc98ScriptSession::clearPendingMushaInput() noexcept {
 
 void Pc98ScriptSession::setHostNumericVariable(std::string name,
                                                std::int32_t value) {
+    if (isTimer8Mirror(name)) {
+        mushaRuntime_.setTimer8(static_cast<std::uint16_t>(value));
+        for (const auto& binding : timer8Mirrors)
+            runtime_.setVariable(binding.remaining, mushaRuntime_.timer8());
+        return;
+    }
     runtime_.setVariable(std::move(name), value);
 }
 
@@ -2105,8 +2201,17 @@ void Pc98ScriptSession::requestScriptSkip() noexcept {
 
 void Pc98ScriptSession::writeVariable(PmBasicAbiState& state,
                                       const std::string& name,
-                                      std::int32_t value) const {
+                                      std::int32_t value) {
     if (!state.writeVariable) return;
+    if (isTimer8Mirror(name)) {
+        mushaRuntime_.setTimer8(static_cast<std::uint16_t>(value));
+        for (const auto& binding : timer8Mirrors)
+            state.writeVariable(binding.remaining, mushaRuntime_.timer8());
+        return;
+    }
+    // WIDDIRSL_RD_DEMO uses TMVWAT(2), i.e. VSYNCC, not a new timer.
+    if (name == "PM2_WIDDDEMO_WAIT_REMAINING")
+        state.writeVariable("PM2_VSYNC_MAIN_REMAINING", static_cast<std::uint16_t>(value));
     state.writeVariable(name, value);
     // Source-owned GUI elements can remain on the display bank after the
     // original P98F selectors diverge. Record the actual page of the source
@@ -2123,6 +2228,7 @@ void Pc98ScriptSession::writeVariable(PmBasicAbiState& state,
 
 std::int32_t Pc98ScriptSession::readVariable(const PmBasicAbiState& state,
                                              const std::string& name) const {
+    if (isTimer8Mirror(name)) return mushaRuntime_.timer8();
     return state.readVariable ? state.readVariable(name) : 0;
 }
 
@@ -2145,12 +2251,8 @@ std::uint16_t Pc98ScriptSession::readRetailRandomSeed() {
         retailTimerSeedsForTesting_.pop_front();
         return seed;
     }
-    // V98TIMER.ASM/VPCTIMER.ASM TMVRND both read VSYNCR (a WORD counter
-    // incremented once each V-SYNC IRQ). A 60 Hz host tick is the nearest
-    // available source-backed clock; headless sessions use zero rather than
-    // an unrelated wall-clock or PRNG. TMVCLR/STP/CNT lifecycle parity is
-    // still pending and is NOT a verified retail-binary timer oracle.
-    return rngSourceClock_.tmvrnd();
+    // V98TMVRND reads the same VSYNCR WORD incremented by TMINT.
+    return tickScheduler_.runCounter();
 }
 
 std::int32_t Pc98ScriptSession::nextRandomSample() {
@@ -2161,6 +2263,15 @@ std::int32_t Pc98ScriptSession::nextRandomSample() {
     }
     return retailRng_.next(kRetailRandomTable,
                            [this] { return readRetailRandomSeed(); });
+}
+
+// All direct RANDAM callers share the parent DATA write set, including child XRANDAM.
+std::int32_t Pc98ScriptSession::sourceRandam(PmBasicAbiState& state, std::uint16_t maximum) {
+    const auto call = asm98::randam(maximum,
+        [this]() { return static_cast<std::uint16_t>(nextRandomSample()); });
+    writeVariable(state, "IRND", call.irnd);
+    if (call.writesRndold) writeVariable(state, "RNDOLD", call.rndold);
+    return call.ax;
 }
 
 void Pc98ScriptSession::updateCalendar(PmBasicAbiState& state,
@@ -2467,11 +2578,7 @@ void Pc98ScriptSession::updateCalendar(PmBasicAbiState& state,
     // PCALC_M_BORN calls the same RANDAM.ASM as the script wrapper. Its
     // calls update IRND and RNDOLD, but not the PM-BASIC REG_AX register.
     const auto randomRange = [this, &state](std::int32_t maximum) {
-        const auto call = asm98::randam(static_cast<std::uint16_t>(maximum),
-            [this]() { return static_cast<std::uint16_t>(nextRandomSample()); });
-        writeVariable(state, "IRND", call.irnd);
-        if (call.writesRndold) writeVariable(state, "RNDOLD", call.rndold);
-        return static_cast<std::int32_t>(call.ax);
+        return sourceRandam(state, static_cast<std::uint16_t>(maximum));
     };
 
     const auto sourceChkMaxPara = [this, &state, &word](std::uint16_t incomingAx) {
@@ -3148,6 +3255,7 @@ void Pc98ScriptSession::loadProgram(const std::vector<std::string>& targets,
     pc98KeyInputRequested_ = false;
     if (targets.empty()) {
         active_ = false;
+        tickScheduler_.end();
         throw Error("PM-BASIC LOAD boundary contained no script target");
     }
     PmScript merged;
@@ -3231,6 +3339,7 @@ void Pc98ScriptSession::loadProgram(const std::vector<std::string>& targets,
         // The VM has already left the source program at a LOAD boundary. Do
         // not advertise an active session whose next program failed to load.
         active_ = false;
+        tickScheduler_.end();
         throw;
     }
     scriptsLoaded_ += targets.size();
@@ -3251,6 +3360,15 @@ void Pc98ScriptSession::loadProgram(const std::vector<std::string>& targets,
 
 RuntimeResult Pc98ScriptSession::step(std::size_t maxSteps) {
     const auto remember = [this](RuntimeResult result) {
+        for (const auto& binding : timer8Mirrors)
+            if (runtime_.variable(binding.remaining) != mushaRuntime_.timer8())
+                runtime_.setVariable(binding.remaining, mushaRuntime_.timer8());
+        // TMVEND belongs to resident shutdown, not a top-level fixture RET.
+        if (!active_ && (runtime_.variable("FLAGEXIT") != 0 ||
+            result.detail == "END" ||
+            result.reason == RuntimeResult::StopReason::UnsupportedStatement ||
+            result.reason == RuntimeResult::StopReason::NotCompiledLine))
+            tickScheduler_.end();
         lastResult_ = result;
         return result;
     };

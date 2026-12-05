@@ -8,6 +8,8 @@
 #include "pm2/pc98_text.hpp"
 
 #include <algorithm>
+#include <array>
+#include "pm2/pc98_tick_scheduler.hpp"
 #include <chrono>
 #include <cstddef>
 #include <filesystem>
@@ -854,6 +856,99 @@ void testTimerWordAndStrictWait() {
     require(session.runtime().variable("DONE") == 1, "WAIT2 deadline failed");
 }
 
+void testRegisterBankAndIrqOrder(){
+    using E = pm2::Pc98TickEvent;
+    pm2::Pc98TickScheduler irq;
+    for(std::size_t i=0;i<8;++i) irq.setCounter(i, static_cast<std::uint16_t>(10+i));
+    std::array<std::uint8_t,16> keys{};
+    keys[4]=0x40;
+    irq.setKeyTable(keys);
+    irq.setPaletteInterrupt(true);
+    irq.establishOrigin(65535);
+    const auto& events=irq.advance();
+    require(events==std::vector<E>{E::Counters,E::TickIncrement,E::Pmdvrt,E::F3Clear,E::KeyMusic,E::PaletteEffects,E::Intmus},"TMINT event order");
+    require(irq.runCounter()==0,"VSYNCR overflow");
+    for(std::size_t i=0;i<8;++i)
+        require(irq.counter(i)==(i==4||i==7?9+i:0),"F3 register mask");
+    keys[4]=0;irq.setKeyTable(keys);irq.setPaletteInterrupt(false);
+    for(std::size_t i=0;i<8;++i)irq.setCounter(i,static_cast<std::uint16_t>(20+i));
+    irq.setJumpCounter(9);irq.saveValues();
+    (void)irq.advance();
+    irq.setCounter(7,99);
+    const auto monotonic=irq.tick();
+    irq.loadValues();
+    for(std::size_t i=0;i<7;++i)require(irq.counter(i)==20+i,"TMVLOD restored wrong word");
+    require(irq.counter(7)==99&&irq.runCounter()==0&&irq.jumpCounter()==9&&irq.tick()==monotonic,"TMVLOD inclusion/exclusion or monotonic epoch");
+    irq.setJumpCounter(2);
+    require(irq.advance()==std::vector<E>{E::Counters,E::TickIncrement,E::Jump},"VSYNCJ branch after decrement");
+    require(irq.jumpCounter()==1,"VSYNCJ decrement");
+    require(irq.advance()==std::vector<E>{E::Counters,E::TickIncrement,E::Pmdvrt,E::KeyMusic,E::Intmus},"PALET_SW gate / jump exit");
+    irq.end();auto r=irq.runCounter();require(irq.advance().empty()&&irq.runCounter()==r,"TMVEND must stop IRQ");
+    irq.start();require(irq.runCounter()==r,"TMVSRT must not reset VSYNCR");
+}
+void testHeldF3SourceInterrupt() {
+    Fixture fixture;
+    fixture.writeScript("TIMER1(60)\r\nWAIT1\r\nFIRST=1\r\n"
+                        "TIMER2(60)\r\nWAIT2\r\nSECOND=1\r\n"
+                        "TIMER1(60)\r\nPARC(4)\r\nTHIRD=1\r\n"
+                        "WAITU\r\nDONE=1");
+    pm2::RetailSession retail(fixture.root);
+    auto& session = retail.session();
+    session.start("F1PT.GNX"); retail.enterRetailPresentation();
+    (void)retail.advanceAt(0);
+    auto& vm = session.runtime();
+    session.setHostNumericVariable("PM2_MUSHA_SHIFT_WAIT", 12);
+    (void)retail.setHostKeyPressedAt(pm2::Pc98HostKey::F3, true, 0);
+    // V98KEYBO KEYINT_EXIT clears the armed timers on the keyboard IRQ.
+    require(vm.variable("FIRST") == 0 && vm.variable("PM2_TIMER1_REMAINING") == 0,
+            "F3 keyboard IRQ must clear the timer without resuming the VM");
+    (void)retail.pumpFrameAt(1);
+    require(vm.variable("FIRST") == 1 && vm.variable("SECOND") == 0 &&
+            vm.variable("PM2_TIMER2_REMAINING") == 60,
+            "first IRQ must clear only already armed timers");
+    (void)retail.pumpFrameAt(1);
+    require(vm.variable("SECOND") == 0, "duplicate host tick fabricated IRQ");
+    (void)retail.pumpFrameAt(2);
+    require(vm.variable("SECOND") == 1 && vm.variable("THIRD") == 0,
+            "second IRQ failed to release WAIT2");
+    (void)retail.pumpFrameAt(3);
+    require(vm.variable("THIRD") == 1 && vm.variable("PM2_MUSHA_SHIFT_WAIT") == 9,
+            "PARC(4) or independent field timer mismatch");
+    requireWaiting(retail, "F3 reached explicit acknowledgement");
+    (void)retail.pumpFrameAt(4);
+    require(vm.variable("DONE") == 0, "F3 bypassed acknowledgement");
+
+    Fixture release;
+    release.writeScript("TIMER1(60)\r\nWAIT1\r\nTIMER2(60)\r\nWAIT2\r\nDONE=1");
+    pm2::RetailSession stopped(release.root);
+    stopped.session().start("F1PT.GNX"); stopped.enterRetailPresentation();
+    (void)stopped.advanceAt(0);
+    (void)stopped.setHostKeyPressedAt(pm2::Pc98HostKey::F3, true, 0);
+    (void)stopped.setHostKeyPressedAt(pm2::Pc98HostKey::F3, false, 1);
+    (void)stopped.pumpFrameAt(1);
+    require(stopped.session().runtime().variable("PM2_TIMER2_REMAINING") == 60,
+            "release lost earlier IRQ clear or cleared new timer");
+    (void)stopped.pumpFrameAt(60);
+    require(stopped.session().runtime().variable("DONE") == 0, "timer expired early");
+    (void)stopped.pumpFrameAt(61);
+    require(stopped.session().runtime().variable("DONE") == 1, "normal timer did not resume");
+}
+
+void testF3SynchronousFade() {
+    Fixture fixture;
+    fixture.writeScript("PALET_SET(0)\r\nTIMER1(180)\r\nEFC(1)\r\nDONE=1");
+    pm2::RetailSession retail(fixture.root);
+    auto& session = retail.session();
+    session.start("F1PT.GNX"); retail.enterRetailPresentation();
+    (void)retail.advanceAt(0);
+    (void)retail.setHostKeyPressedAt(pm2::Pc98HostKey::F3, true, 0);
+    for (unsigned tick = 1; tick <= 21; ++tick) {
+        (void)retail.pumpFrameAt(tick);
+        if (tick < 21) require(session.runtime().variable("DONE") == 0, "fade skipped a phase");
+    }
+    require(session.runtime().variable("DONE") == 1, "F3 failed to clear synchronous DSPWAIT");
+}
+
 void testTextVsyncDoesNotConsumeBasicTimer1() {
     Fixture fixture;
     fixture.writeScript("TXOPEN(5)\r\nTIMER1(200)\r\nTXF(7,2)\r\n"
@@ -1551,6 +1646,9 @@ int main() {
         testAudioCheckpointConsumerReinitializesMidi();
         testTimer2AdvancesWithoutStatusPoll();
         testTimerWordAndStrictWait();
+        testRegisterBankAndIrqOrder();
+        testHeldF3SourceInterrupt();
+        testF3SynchronousFade();
         testSourceMouseSequence();
         testLiveWaitKeepsChordPhase();
         testDemoShortcutAndHostInputExtension();

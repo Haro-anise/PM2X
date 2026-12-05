@@ -1123,10 +1123,7 @@ void Pc98ScriptSession::registerNativesEditor() {
                     // KOSO11/WIDCMND.ASM WIDCMND_SLCT_DEMO calls XRANDAM
                     // with CX=9, then decrements its 1-based result for BX.
                     constexpr std::int32_t kCommands = 9;
-                    constexpr std::int32_t kRandamBucket = 20000 / kCommands;
-                    auto selected = ((nextRandomSample() - 1) * 100) /
-                                    kRandamBucket + 1;
-                    if (selected > kCommands) selected = kCommands;
+                    const auto selected = sourceRandam(state, kCommands);
                     state.bx = selected - 1;
                     writeVariable(state, "PM2_MAIN_COMMAND_SELECTED", state.bx);
                     writeVariable(state, "PM2_DISK_CHILD_EXIT_STATUS", state.bx);
@@ -1403,6 +1400,9 @@ void Pc98ScriptSession::registerNativesEditor() {
                             }
                             while (frame < count) {
                                 std::int32_t changed = setting("PM2_OPENING_SCROLL_CHANGED_PIXELS", 0);
+                                // MOV1VR writes one plane. Claim the write page once,
+                                // not twice per pixel (each claim bumps its revision).
+                                auto& target = video_.legacyWritePage();
                                 for (int row = 0; row < height; ++row) {
                                     const auto sourceY = static_cast<std::uint32_t>(
                                         frame * step + row);
@@ -1422,7 +1422,7 @@ void Pc98ScriptSession::registerNativesEditor() {
                                                 destinationPixelY) * 640U +
                                                 destinationPixelX + dot;
                                             const auto previous =
-                                                video_.legacyWritePage().indexedPixels[at];
+                                                target.indexedPixels[at];
                                             const auto next = (sourceByte & bit) != 0U
                                                 ? static_cast<std::uint8_t>(previous | 0x08U)
                                                 : static_cast<std::uint8_t>(previous & 0xf7U);
@@ -1430,14 +1430,14 @@ void Pc98ScriptSession::registerNativesEditor() {
                                                 changed < std::numeric_limits<std::int32_t>::max()) {
                                                 ++changed;
                                             }
-                                            video_.legacyWritePage().indexedPixels[at] = next;
-                                            video_.legacyWritePage().alpha[at] = 255;
+                                            target.indexedPixels[at] = next;
+                                            target.alpha[at] = 255;
                                         }
                                     }
                                 }
-                                video_.legacyWritePage().active = true;
-                                video_.legacyWritePage().sourceScript = state.sourceScript;
-                                video_.legacyWritePage().sourceLine = state.sourceLine;
+                                target.active = true;
+                                target.sourceScript = state.sourceScript;
+                                target.sourceLine = state.sourceLine;
                                 writeVariable(state, "PM2_OPENING_SCROLL_CHANGED_PIXELS", changed);
                                 writeVariable(state, "PM2_OPENING_SCROLL_FRAMES_COPIED",
                                               setting("PM2_OPENING_SCROLL_FRAMES_COPIED", 0) + 1);
@@ -1666,7 +1666,9 @@ void Pc98ScriptSession::registerNativesEditor() {
             // a source key or proof that VSYNC2 has expired.
             if (hostWaitResumeNative_ == "PARC") hostWaitResumeNative_.clear();
             if (interactive_ && keyTen.special != 3 && keyTen.special != 4 &&
-                readVariable(state, "PM2_TIMER1_REMAINING") > 0 &&
+                (readVariable(state, "PM2_TIMER1_REMAINING") > 0 ||
+                 (openingPresentationSync_ && currentProgram_ == "OPENING.TXT" &&
+                  !state.retryingPendingCall)) &&
                 !pc98KeyInputRequested_) {
                 state.yield = true;
                 state.yieldReason = "PC-98 timer/key poll";

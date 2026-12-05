@@ -120,6 +120,7 @@ bool pc98_host_key_from_sdl_symbol(SDL_Keycode symbol,
     }
 }
 
+
 bool event_action(const SDL_Event& ev, ShellAction& out) {
     if (ev.type == SDL_MOUSEBUTTONDOWN &&
         ev.button.which != SDL_TOUCH_MOUSEID && ev.button.button == SDL_BUTTON_RIGHT) {
@@ -685,10 +686,16 @@ int retail_self_test(const std::filesystem::path& pc98_root,
     return 0;
 }
 
-int draw_sdl_frame(SDL_Renderer* renderer, SDL_Texture* texture) {
+int draw_sdl_frame(SDL_Renderer* renderer, SDL_Texture* texture,
+                   bool stretch43 = false) {
     // Clear the whole backbuffer, including the bars outside the logical viewport.
     if (SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255) != 0 ||
         SDL_RenderClear(renderer) != 0) return -1;
+    if (stretch43) {
+        const SDL_Rect source{0, 40, 640, 400};
+        const SDL_Rect target{0, 0, 640, 480};
+        return SDL_RenderCopy(renderer, texture, &source, &target);
+    }
     return SDL_RenderCopy(renderer, texture, nullptr, nullptr);
 }
 
@@ -803,7 +810,10 @@ int main(int argc, char** argv) {
     const auto* glyphs = hasPc98Glyphs ? &pc98Glyphs : nullptr;
     std::cerr << "PM2X PC-98 native: source VRAM is the only display owner\n";
     std::unique_ptr<pm2::RetailSession> retail;
-    if (SDL_Init(SDL_INIT_VIDEO|SDL_INIT_GAMECONTROLLER)!=0) { std::cerr<<SDL_GetError()<<"\n"; return 3; }
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER) != 0) {
+        std::cerr << SDL_GetError() << '\n';
+        return 3;
+    }
     SDL_Window* window=SDL_CreateWindow("PM2X PC-98 Native",SDL_WINDOWPOS_CENTERED,SDL_WINDOWPOS_CENTERED,960,720,SDL_WINDOW_SHOWN|SDL_WINDOW_RESIZABLE);
     if (!window) { std::cerr<<SDL_GetError()<<"\n"; SDL_Quit(); return 3; }
     SDL_Renderer* renderer=SDL_CreateRenderer(window,-1,SDL_RENDERER_ACCELERATED|SDL_RENDERER_PRESENTVSYNC);
@@ -847,17 +857,19 @@ int main(int argc, char** argv) {
         pm2::HostClock::Cadence::Pc98Default24kHz);
     pm2::HostFrameCache host_frame_cache;
     pm2::PhysicalInputReleaseGuard input_release_guard;
-    auto updateHostMousePosition = [&](int logicalX, int logicalY) {
+    auto screenPointToFrame = [&](int logicalX, int logicalY) {
+        const auto pointer = pm2::sdl_logical_event_to_640x480(logicalX, logicalY);
+        return pointer.inside_viewport ? std::pair{pointer.x, pointer.y} : std::pair{-1, -1};
+    };
+    auto updateHostMousePosition = [&](int logicalX, int logicalY, [[maybe_unused]] bool fromPad = false) {
         if (!retail) return;
-        const auto pointer = pm2::sdl_logical_event_to_640x480(
-            logicalX, logicalY);
-        mousePosition = pointer.inside_viewport
-            ? std::pair{pointer.x, pointer.y} : std::pair{-1, -1};
+        mousePosition = screenPointToFrame(logicalX, logicalY);
         const auto [sourceX, sourceY] = inputViewport.toSource(
             mousePosition.first, mousePosition.second);
         if (sourceX >= 0 && sourceY >= 0)
             retail->session().setHostMousePosition(sourceX, sourceY);
     };
+
     auto sync_owner_to_scene=[&]() {
         if (!retail) return;
         // A scene intent may not overwrite an explicit Battle or Modal owner.
@@ -885,6 +897,7 @@ int main(int argc, char** argv) {
             audio_consumer.reset();
             audio_session_valid=false;
             retail=std::make_unique<pm2::RetailSession>(pc98_root);
+            retail->enableOpeningPresentationSync();
             retail->session().setPc98GlyphAtlas(glyphs);
             if (developerShops) retail->session().enableDeveloperShops();
             const auto capabilities = audio ? audio->sourceAudioCapabilities()
@@ -940,7 +953,9 @@ int main(int argc, char** argv) {
                 const bool transitionPending = !lastSetup || lastSetup->stage != stage ||
                     (setupEntering && elapsed < setupEntryTicks) ||
                     (outgoingSetup && elapsed < setupOverlapTicks);
-                if (transitionPending &&
+                bool portMenuButton = false;
+                if (transitionPending && !portMenuButton &&
+                    !((ev.type == SDL_KEYDOWN || ev.type == SDL_KEYUP) && ev.key.keysym.sym == SDLK_F3) &&
                     (ev.type == SDL_MOUSEBUTTONDOWN || ev.type == SDL_FINGERDOWN ||
                      ev.type == SDL_KEYDOWN || ev.type == SDL_CONTROLLERBUTTONDOWN))
                     continue;
@@ -1052,14 +1067,10 @@ int main(int argc, char** argv) {
                 SDL_GetWindowSize(window, &ww, &wh);
                 const auto point = pm2::sdl_touch_to_logical_640x480(
                     ev.tfinger.x, ev.tfinger.y, {0, 0, ww, wh});
-                const auto [lx, ly] = point.inside_viewport
-                    ? inputViewport.toSource(point.x, point.y) : std::pair{-1, -1};
-                if (retail && retail->requestOpeningSkip()) {
-                    (void)retail->advanceAt(host_clock.tick60());
-                    pm2::sync_shell_to_retail(
-                        state, retail->view(), retail->screenContext());
-                    continue;
-                }
+                const auto framePoint = point.inside_viewport
+                    ? screenPointToFrame(point.x, point.y) : std::pair{-1, -1};
+                const auto [lx, ly] = inputViewport.toSource(
+                    framePoint.first, framePoint.second);
                 if (retail && pm2::route_retail_ui_pointer_at(
                                   state, *retail, lx, ly,
                                   host_clock.tick60())) {
@@ -1096,15 +1107,7 @@ int main(int argc, char** argv) {
                 if(pm2::route_retail_ui_pointer_at(state,*retail,lx,ly,host_clock.tick60()))continue;
             }
             if (ev.type==SDL_MOUSEBUTTONDOWN && ev.button.button==SDL_BUTTON_LEFT) {
-                if (retail && retail->requestOpeningSkip()) {
-                    (void)retail->advanceAt(host_clock.tick60());
-                    pm2::sync_shell_to_retail(state, retail->view(), retail->screenContext());
-                    continue;
-                }
-                const auto pointer = pm2::sdl_logical_event_to_640x480(
-                    ev.button.x, ev.button.y);
-                mousePosition = pointer.inside_viewport
-                    ? std::pair{pointer.x, pointer.y} : std::pair{-1, -1};
+                mousePosition = screenPointToFrame(ev.button.x, ev.button.y);
                 const auto [lx, ly] = inputViewport.toSource(
                     mousePosition.first, mousePosition.second);
                 if (retail) {
@@ -1123,12 +1126,6 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 if (retail && route_save_load_modal_action(state, *retail, action, hostTick)) {
-                    continue;
-                }
-                if (retail && (action == ShellAction::Confirm || action == ShellAction::Back) &&
-                    retail->requestOpeningSkip()) {
-                    (void)retail->advanceAt(hostTick);
-                    pm2::sync_shell_to_retail(state, retail->view(), retail->screenContext());
                     continue;
                 }
                 if (retail && pm2::route_retail_ui_action(
@@ -1152,6 +1149,7 @@ int main(int argc, char** argv) {
         if (!state.running) break;
         if (retail) {
             pm2::syncHostClockModal(host_clock, retail->screenContext());
+            const auto frameTick = host_clock.tick60();
             const auto progress = retail->progress();
             if (retail->shouldExitApplication()) {
                 state.scene = pm2::SceneId::Quit;
@@ -1168,7 +1166,8 @@ int main(int argc, char** argv) {
                          progress.detail;
                 std::cerr << error << "\n";
                 state.running = false;
-            } else if (retail->pumpFrameAt(host_clock.tick60())) {
+            }
+            else if (retail->pumpFrameAt(frameTick)) {
                 pm2::sync_shell_to_retail(state, retail->view(), retail->screenContext());
             }
             if ((retail->screenContext().owner() == pm2::HostScreenOwner::Modal &&
@@ -1278,7 +1277,7 @@ int main(int argc, char** argv) {
             if (!error.empty()) std::cerr << error << "\n";
             reportedRenderDiagnostic = error;
         }
-        bool cursorDrawn = false;
+        [[maybe_unused]] bool cursorDrawn = false;
         if (retail && retail->sourceTextWaitCursorVisible()) {
             const auto [xByte, yScanline] =
                 retail->sourceTextWaitCursorOrigin();
@@ -1289,35 +1288,49 @@ int main(int argc, char** argv) {
                 frame, palette, xByte, yScanline,
                 retail->sourceTextWaitCursorOn(), inputViewport);
         }
+        bool gamepadCursor = false;
         if (!setupPalette && retail && retail->sourceMouseCursorVisible() &&
-            SDL_GetMouseFocus() == window) {
-            int windowX = 0, windowY = 0;
-            SDL_GetMouseState(&windowX, &windowY);
-            float logicalX = -1, logicalY = -1;
-            SDL_RenderWindowToLogical(renderer, windowX, windowY,
-                                       &logicalX, &logicalY);
-            const auto pointer = pm2::sdl_logical_event_to_640x480(
-                static_cast<int>(std::floor(logicalX)),
-                static_cast<int>(std::floor(logicalY)));
-            mousePosition = pointer.inside_viewport
-                ? std::pair{pointer.x, pointer.y} : std::pair{-1, -1};
+            (gamepadCursor || SDL_GetMouseFocus() == window)) {
+            if (!gamepadCursor) {
+                int windowX = 0, windowY = 0;
+                SDL_GetMouseState(&windowX, &windowY);
+                float logicalX = -1, logicalY = -1;
+                SDL_RenderWindowToLogical(renderer, windowX, windowY,
+                                           &logicalX, &logicalY);
+                mousePosition = screenPointToFrame(
+                    static_cast<int>(std::floor(logicalX)),
+                    static_cast<int>(std::floor(logicalY)));
+            }
             const auto& view = retail->view();
             const auto palette = pm2::resolve_pc98_display_palette(
                 view.palette, view.pc98DisplayMode);
-            cursorDrawn = mouseCursor.draw(frame, palette, mousePosition.first,
-                                           mousePosition.second, inputViewport, false) ||
+            auto drawPosition = mousePosition;
+            const bool sourceFieldCursor = view.pendingInput == pm2::PendingInputKind::MushaField &&
+                retail->session().runtime().variable("FLAG_DIRSL_OPEN") != 0;
+            if (sourceFieldCursor) {
+                // MUSAREA and ADJMOV constrain the original field pointer.
+                const auto& mouse = retail->session().hostMouseState();
+                drawPosition = {inputViewport.x + mouse.x, inputViewport.y + mouse.y};
+            }
+            cursorDrawn = mouseCursor.draw(frame, palette, drawPosition.first,
+                                           drawPosition.second, inputViewport, sourceFieldCursor) ||
                           cursorDrawn;
         }
-        if (cursorDrawn != systemCursorHidden) {
-            SDL_ShowCursor(cursorDrawn ? 0 : 1);
-            systemCursorHidden = cursorDrawn;
+        const bool hideSystemCursor = cursorDrawn || gamepadCursor;
+        if (hideSystemCursor != systemCursorHidden) {
+            SDL_ShowCursor(hideSystemCursor ? 0 : 1);
+            systemCursorHidden = hideSystemCursor;
         }
-        SDL_UpdateTexture(texture,nullptr,frame.pixels.data(),int(frame.width*4));
+        if (SDL_UpdateTexture(texture,nullptr,frame.pixels.data(),int(frame.width*4)) != 0) {
+            std::cerr << SDL_GetError() << '\n';
+            break;
+        }
         if (draw_sdl_frame(renderer, texture) != 0) {
             std::cerr << SDL_GetError() << '\n';
             break;
         }
         SDL_RenderPresent(renderer);
+        if (retail) retail->notifyFramePresented();
         SDL_Delay(8);
     }
 

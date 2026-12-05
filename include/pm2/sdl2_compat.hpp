@@ -12,6 +12,8 @@ typedef std::int16_t Sint16; typedef std::int32_t Sint32; typedef std::int64_t S
 typedef Sint32 SDL_Scancode; typedef Sint32 SDL_JoystickID;
 typedef Sint64 SDL_TouchID; typedef Sint64 SDL_FingerID;
 typedef Uint32 SDL_AudioDeviceID; typedef Uint16 SDL_AudioFormat;
+typedef int SDL_GameControllerAxis;
+typedef int SDL_GameControllerButton;
 struct SDL_Window; struct SDL_Renderer; struct SDL_Texture;
 struct _SDL_GameController; typedef struct _SDL_GameController SDL_GameController;
 struct _SDL_Joystick; typedef struct _SDL_Joystick SDL_Joystick;
@@ -38,22 +40,28 @@ SDL_Texture* SDL_CreateTexture(SDL_Renderer*,Uint32,int,int,int); void SDL_Destr
 int SDL_UpdateTexture(SDL_Texture*,const SDL_Rect*,const void*,int); int SDL_RenderSetLogicalSize(SDL_Renderer*,int,int);
 int SDL_SetRenderDrawColor(SDL_Renderer*,Uint8,Uint8,Uint8,Uint8); int SDL_RenderClear(SDL_Renderer*);
 int SDL_RenderCopy(SDL_Renderer*,SDL_Texture*,const SDL_Rect*,const SDL_Rect*); void SDL_RenderPresent(SDL_Renderer*);
+int SDL_RenderFillRect(SDL_Renderer*,const SDL_Rect*); int SDL_RenderFillRects(SDL_Renderer*,const SDL_Rect*,int); int SDL_RenderDrawRect(SDL_Renderer*,const SDL_Rect*);
 int SDL_PollEvent(SDL_Event*); void SDL_Delay(Uint32); void SDL_GetWindowSize(SDL_Window*,int*,int*);
 int SDL_ShowCursor(int);
 SDL_Window* SDL_GetMouseFocus(void);
 Uint32 SDL_GetMouseState(int*, int*);
 void SDL_RenderWindowToLogical(SDL_Renderer*, int, int, float*, float*);
 int SDL_NumJoysticks(void); int SDL_IsGameController(int); SDL_GameController* SDL_GameControllerOpen(int);
-void SDL_GameControllerClose(SDL_GameController*); SDL_Joystick* SDL_GameControllerGetJoystick(SDL_GameController*);
+void SDL_GameControllerClose(SDL_GameController*); void SDL_GameControllerUpdate(void); Uint8 SDL_GameControllerGetButton(SDL_GameController*,SDL_GameControllerButton); SDL_Joystick* SDL_GameControllerGetJoystick(SDL_GameController*);
 SDL_JoystickID SDL_JoystickInstanceID(SDL_Joystick*);
+int SDL_GameControllerAddMapping(const char*);
+int SDL_GameControllerEventState(int);
+int SDL_JoystickEventState(int);
+Sint16 SDL_GameControllerGetAxis(SDL_GameController*,int);
 }
-constexpr Uint32 SDL_INIT_AUDIO=0x10u, SDL_INIT_VIDEO=0x20u, SDL_INIT_GAMECONTROLLER=0x2000u;
+constexpr Uint32 SDL_INIT_AUDIO=0x10u, SDL_INIT_VIDEO=0x20u, SDL_INIT_JOYSTICK=0x200u, SDL_INIT_GAMECONTROLLER=0x2000u;
+constexpr int SDL_ENABLE=1;
 constexpr Uint32 SDL_QUIT=0x100u, SDL_WINDOWEVENT=0x200u, SDL_KEYDOWN=0x300u, SDL_KEYUP=0x301u, SDL_MOUSEMOTION=0x400u, SDL_MOUSEBUTTONDOWN=0x401u, SDL_MOUSEBUTTONUP=0x402u;
 constexpr Uint8 SDL_WINDOWEVENT_FOCUS_LOST=13;
 constexpr Uint32 SDL_FINGERDOWN=0x700u;
 constexpr Uint32 SDL_TOUCH_MOUSEID=static_cast<Uint32>(-1);
 constexpr Uint32 SDL_CONTROLLERDEVICEADDED=0x650u, SDL_CONTROLLERDEVICEREMOVED=0x651u, SDL_CONTROLLERBUTTONDOWN=0x653u, SDL_CONTROLLERBUTTONUP=0x654u;
-constexpr Uint32 SDL_WINDOW_SHOWN=0x4u, SDL_WINDOW_RESIZABLE=0x20u;
+constexpr Uint32 SDL_WINDOW_SHOWN=0x4u, SDL_WINDOW_RESIZABLE=0x20u, SDL_WINDOW_FULLSCREEN_DESKTOP=0x1001u;
 constexpr int SDL_WINDOWPOS_CENTERED=0x2FFF0000;
 constexpr Uint32 SDL_RENDERER_SOFTWARE=0x1u, SDL_RENDERER_ACCELERATED=0x2u, SDL_RENDERER_PRESENTVSYNC=0x4u;
 constexpr int SDL_TEXTUREACCESS_STREAMING=1;
@@ -80,5 +88,17 @@ constexpr SDL_Keycode SDLK_END=(1<<30)|77;
 constexpr SDL_Keycode SDLK_F3=(1<<30)|60;
 constexpr SDL_Keycode SDLK_F9=(1<<30)|66;
 constexpr SDL_Keycode SDLK_KP_DIVIDE=(1<<30)|84;
-enum { SDL_CONTROLLER_BUTTON_A=0, SDL_CONTROLLER_BUTTON_B=1, SDL_CONTROLLER_BUTTON_DPAD_UP=11, SDL_CONTROLLER_BUTTON_DPAD_DOWN=12, SDL_CONTROLLER_BUTTON_DPAD_LEFT=13, SDL_CONTROLLER_BUTTON_DPAD_RIGHT=14 };
+enum {
+    SDL_CONTROLLER_BUTTON_A=0, SDL_CONTROLLER_BUTTON_B=1,
+    SDL_CONTROLLER_BUTTON_X=2, SDL_CONTROLLER_BUTTON_Y=3,
+    SDL_CONTROLLER_BUTTON_BACK=4, SDL_CONTROLLER_BUTTON_GUIDE=5,
+    SDL_CONTROLLER_BUTTON_START=6, SDL_CONTROLLER_BUTTON_LEFTSTICK=7,
+    SDL_CONTROLLER_BUTTON_RIGHTSTICK=8, SDL_CONTROLLER_BUTTON_LEFTSHOULDER=9,
+    SDL_CONTROLLER_BUTTON_RIGHTSHOULDER=10, SDL_CONTROLLER_BUTTON_DPAD_UP=11,
+    SDL_CONTROLLER_BUTTON_DPAD_DOWN=12, SDL_CONTROLLER_BUTTON_DPAD_LEFT=13,
+    SDL_CONTROLLER_BUTTON_DPAD_RIGHT=14, SDL_CONTROLLER_BUTTON_MAX=21
+};
+enum { SDL_CONTROLLER_AXIS_LEFTX=0, SDL_CONTROLLER_AXIS_LEFTY=1,
+       SDL_CONTROLLER_AXIS_RIGHTX=2, SDL_CONTROLLER_AXIS_RIGHTY=3,
+       SDL_CONTROLLER_AXIS_TRIGGERLEFT=4, SDL_CONTROLLER_AXIS_TRIGGERRIGHT=5 };
 #endif

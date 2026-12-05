@@ -2,20 +2,6 @@
 
 namespace pm2 {
 
-struct Pm2Gp32Point {
-    int x{};
-    int y{};
-    constexpr bool operator==(const Pm2Gp32Point&) const = default;
-};
-
-struct Pm2Gp32Rect {
-    int x{};
-    int y{};
-    int width{};
-    int height{};
-    constexpr bool operator==(const Pm2Gp32Rect&) const = default;
-};
-
 struct Pm2Pc98GraphPoint {
     int xBytes{};
     int yScanline{};
@@ -68,23 +54,11 @@ struct Pm2CanonicalScreenLayout {
 struct Pm2CanonicalGeometry {
     inline static constexpr int canvasWidth = 640;
     inline static constexpr int canvasHeight = 480;
-    inline static constexpr int gp32LogicalWidth = 320;
-    inline static constexpr int gp32LogicalHeight = 240;
     inline static constexpr int pc98GraphicsPlaneWidth = 640;
     inline static constexpr int pc98GraphicsPlaneHeight = 400;
     inline static constexpr int pc98GraphBytePixelWidth = 8;
     inline static constexpr Pm2CanonicalScreenLayout screen{
         canvasWidth, canvasHeight, pc98GraphicsPlaneHeight};
-
-    [[nodiscard]] static constexpr Pm2CanonicalPoint fromGp32(
-        Pm2Gp32Point point) noexcept {
-        return {point.x * 2, point.y * 2};
-    }
-
-    [[nodiscard]] static constexpr Pm2CanonicalRect fromGp32(
-        Pm2Gp32Rect rect) noexcept {
-        return {rect.x * 2, rect.y * 2, rect.width * 2, rect.height * 2};
-    }
 
     [[nodiscard]] static constexpr Pm2CanonicalPoint fromPc98Graph(
         Pm2Pc98GraphPoint point) noexcept {
@@ -110,7 +84,7 @@ struct Pm2CanonicalGeometry {
     }
 
     // Resource atlas coordinates belong to their own source plane and are
-    // never implicitly scaled with GP32 logical destinations.
+    // never implicitly scaled with host destinations.
     [[nodiscard]] static constexpr Pm2ResourceRect resourceRect(
         Pm2ResourceRect rect) noexcept {
         return rect;

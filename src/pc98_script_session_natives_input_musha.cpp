@@ -336,7 +336,6 @@ void Pc98ScriptSession::registerNativesInputAndMusha() {
             ? (savedBank - 1)
             : readVariable(state, "WIDSBANK");
         const auto closeSelectorFrame = [&] {
-            const auto previousPatternBank = selectedPatternBank_;
             const auto displayPage = mapMode ? video_.displayPage() :
                 static_cast<HardwarePage>(std::clamp(
                     readVariable(state, "PM2_SLCT_FRAME_DISPLAY_PAGE"), 0, 1));
@@ -345,12 +344,12 @@ void Pc98ScriptSession::registerNativesInputAndMusha() {
                     readVariable(state, "PM2_SLCT_FRAME_WRITE_PAGE"), 0, 1));
             const auto restore = [&](HardwarePage page) {
                 video_.selectPages(displayPage, page);
-                const auto previousPageBank = video_.legacyWritePage().selectedBank;
                 selectedPatternBank_ = selectorBackupBank;
                 video_.legacyWritePage().selectedBank = selectorBackupBank;
-                restorePatternRecords(state, selectorBackupBank,
-                                      readVariable(state, "PM2_SLCT_FRAME_RECORD"), 1);
-                video_.legacyWritePage().selectedBank = previousPageBank;
+                // BACKLOAD calls C1PATPUT(BACKPAT=0), including its missing-slot return.
+                putLiveBackupSlot(state, selectorBackupBank, 0);
+                selectedPatternBank_ = 0;
+                video_.legacyWritePage().selectedBank = 0;
             };
             restore(writePage);
             // WIDSLC_RPGCLOSE WINDOW_CLOSE -> PC98CLOSE: same BACKLOAD
@@ -359,7 +358,9 @@ void Pc98ScriptSession::registerNativesInputAndMusha() {
                 restore(writePage == HardwarePage::Page0
                     ? HardwarePage::Page1 : HardwarePage::Page0);
             video_.selectPages(displayPage, writePage);
-            selectedPatternBank_ = previousPatternBank;
+            selectedPatternBank_ = 0;
+            video_.legacyWritePage().selectedBank = 0;
+            writeVariable(state, "PM2_PTBK_BANK", 0);
             writeVariable(state, "PM2_SLCT_FRAME_ACTIVE", 0);
             writeVariable(state, "PM2_SLCT_TEXT_RASTERIZED", 0);
             writeVariable(state, "PM2_SLCT_FRAME_TWO_SIDE", 0);
@@ -421,16 +422,18 @@ void Pc98ScriptSession::registerNativesInputAndMusha() {
             }
             const auto displayPage = video_.displayPage();
             const auto writePage = video_.writePage();
-            const auto previousPatternBank = selectedPatternBank_;
-            const auto previousPageBank = video_.legacyWritePage().selectedBank;
+            // BACKSAVE first selects physical VRAM, then clears the requested bank.
+            patternDrawTarget_ = false;
+            writeVariable(state, "PM2_PIC_DRAW_TARGET", 0);
+            writeVariable(state, "PM2_PIC_COPY_DEST_VIRTUAL", 0);
             selectedPatternBank_ = selectorBackupBank;
             video_.legacyWritePage().selectedBank = selectorBackupBank;
             // WIDSLCT::BACKSAVE calls C1PATCLR before C1PATGTA.
             // Never accumulate one backup per closed selector in PARTBUF.
             clearPattern(state);
             int record = -1;
-            if (captureBackupRect(state, selectorBackupBank, x, y,
-                                  widthBytes, height, record)) {
+            if (captureWindowBankRect(state, selectorBackupBank, x, y,
+                                      widthBytes, height, record)) {
                 Pc98VideoFrameAssets assets;
                 if (pc98VisualCatalog_ != nullptr) {
                     for (std::size_t corner = 0; corner < 4U; ++corner)
@@ -511,8 +514,10 @@ void Pc98ScriptSession::registerNativesInputAndMusha() {
                 // WIDMNUINI sets the flag; WIDFREAM ON/OFF are RET-only.
                 writeVariable(state, "WIDMNUBER_FLAG", 1);
             }
-            selectedPatternBank_ = previousPatternBank;
-            video_.legacyWritePage().selectedBank = previousPageBank;
+            // BACKSAVE ends in NORMAL_BANK, not the caller's former bank.
+            selectedPatternBank_ = 0;
+            video_.legacyWritePage().selectedBank = 0;
+            writeVariable(state, "PM2_PTBK_BANK", 0);
         }
 
         // VIEWMAP 520-590: the logical VRAM98FLAG is NOT the current
@@ -596,12 +601,7 @@ void Pc98ScriptSession::registerNativesInputAndMusha() {
                     !textMode && readVariable(state, "FLAG_LEFT_BOTTON_DISABLE") == 0;
                 const auto maximum = std::min<std::int32_t>(
                     optionCount + (rightButtonEnabled ? 1 : 0), 200);
-                auto random = std::int32_t{1};
-                if (maximum > 1) {
-                    const auto bucket = 20000 / maximum;
-                    random = ((nextRandomSample() - 1) * 100) / bucket + 1;
-                }
-                if (random > maximum) random = maximum;
+                const auto random = sourceRandam(state, static_cast<std::uint16_t>(maximum));
                 selected = random - 1;
                 if (selected >= optionCount) selected = -1;
                 supplied = true;
@@ -967,11 +967,8 @@ void Pc98ScriptSession::registerNativesInputAndMusha() {
                 writeVariable(state, "WIDDDEMO_NOW", 1);
             if (!variables.contains("WIDDDEMO_NOW2"))
                 writeVariable(state, "WIDDDEMO_NOW2", 1);
-            if (!variables.contains("PM2_WIDDDEMO_WAIT_REMAINING"))
-                writeVariable(state, "PM2_WIDDDEMO_WAIT_REMAINING", 2);
             if (runtime_.variable("PM2_WIDDDEMO_WAIT_ACTIVE") == 0) {
-                if (runtime_.variable("PM2_WIDDDEMO_WAIT_REMAINING") <= 0)
-                    writeVariable(state, "PM2_WIDDDEMO_WAIT_REMAINING", 2);
+                writeVariable(state, "PM2_WIDDDEMO_WAIT_REMAINING", 2);
                 writeVariable(state, "PM2_WIDDDEMO_WAIT_ACTIVE", 1);
             }
 
@@ -981,23 +978,17 @@ void Pc98ScriptSession::registerNativesInputAndMusha() {
             std::int64_t summedY = 0;
             std::size_t reads = 0;
             bool camp = false;
-            const auto sourceRandam = [this](int maximum) {
-                const auto sample = nextRandomSample();
-                const int bucket = 20000 / maximum;
-                const auto value = ((sample - 1) * 100) / bucket + 1;
-                return std::min(value, maximum);
-            };
             const auto readDirection = [&] {
                 auto direction = runtime_.variable("WIDDDEMO_NOW");
                 if (direction == 5) {
-                    direction = sourceRandam(4);
+                    direction = sourceRandam(state, 4);
                     writeVariable(state, "WIDDDEMO_NOW", direction);
                 }
 
                 auto count = runtime_.variable("WIDDDEMO_NOW2") + 1;
                 if (count >= 200) {
                     count = 0;
-                    if (sourceRandam(10) == 2) {
+                    if (sourceRandam(state, 10) == 2) {
                         direction = 5;
                     } else if (direction == 1) {
                         direction = 3;
@@ -1032,8 +1023,11 @@ void Pc98ScriptSession::registerNativesInputAndMusha() {
                 auto remaining = std::max(
                     0, runtime_.variable("PM2_WIDDDEMO_WAIT_REMAINING"));
 
-                // MAP_MOVE checks its walk timeout before polling direction.
-                if (mushaRuntime_.state().remaining_time > 0) {
+                // A read already inside MAP_MOVE_MOUSE is not preempted by
+                // TIME_OUT_CHECK, nor is the opposite VRAM phase.
+                if (mushaRuntime_.state().remaining_time > 0 ||
+                    mushaRuntime_.waitingForMovementInput() ||
+                    mushaRuntime_.state().walk_vram_flag) {
                     while (remaining <= 0 && reads < 512U && !camp) {
                         readDirection();
                         remaining += 2;
@@ -1059,22 +1053,36 @@ void Pc98ScriptSession::registerNativesInputAndMusha() {
         if (!widdDemoField && function == 3 &&
             mushaRuntime_.active() && mushaRuntime_.state().rpg_mode &&
             readVariable(state, "FLAG_DIRSL_OPEN") != 0) {
-            // WIDMAIN: keyboard direction/camp wins; otherwise sample either
-            // held physical button at the current byte-X / scanline-Y position.
-            // The event-driven controller/touch bridge remains a one-shot input.
+            // WIDDIRSL WIDMAIN: key input stops the cursor; mouse motion
+            // or either effective button starts it. MSCMV2 uses raw buttons,
+            // while MSCSRT consumes a delayed read, including after repaint.
             auto input = pendingMushaDirectionInput_.value_or(MushaInputFrame{});
             if (interactive_) {
+                constexpr auto cursorFlag = "PM2_SOURCE_MOUSE_CURSOR_ACTIVE";
                 const auto keys = hostInput_.directionPanelKeys();
+                const auto previous = readVariable(state, "PM2_MUSHA_DIRECTION_SELECTION");
+                bool cursor = readVariable(state, cursorFlag) != 0;
+                const auto startCursor = [&] {
+                    (void)hostInput_.readDelayedMouseButtons();
+                    cursor = true;
+                };
                 if (keys.camp || keys.dx != 0 || keys.dy != 0) {
                     input = {};
                     input.back = keys.camp;
                     input.left = keys.dx < 0; input.right = keys.dx > 0;
                     input.up = keys.dy < 0; input.down = keys.dy > 0;
                     input.source_dx = keys.dx; input.source_dy = keys.dy;
+                    if (cursor) {
+                        cursor = false;
+                        hostInput_.clearMouseDirection();
+                    }
                 } else if (!pendingMushaDirectionInput_) {
                     const auto& mouse = hostInput_.mouseState();
-                    if (mouse.physicalLeftDown || mouse.physicalRightDown) {
-                        switch (Pc98MushaDirectionLayout::hitTestPixel(mouse.x, mouse.y)) {
+                    const bool pressed = mouse.leftDown() || mouse.rightDown();
+                    if (!cursor && (pressed || mouse.directionX != 0 || mouse.directionY != 0))
+                        startCursor();
+                    if (cursor && pressed) {
+                        switch (Pc98MushaDirectionLayout::hitTestSourceCursor(mouse.x, mouse.y)) {
                         case 1: input.up = true; break;
                         case 2: input.down = true; break;
                         case 3: input.left = true; break;
@@ -1083,7 +1091,17 @@ void Pc98ScriptSession::registerNativesInputAndMusha() {
                         default: break;
                         }
                     }
+                    const auto selected = mushaDirectionSelectionForInput(input);
+                    if (cursor && selected != previous) {
+                        cursor = false;
+                        if (selected != 5) startCursor();
+                    }
+                } else if (cursor) {
+                    // Semantic controller/touch fallback is not a PC-98 IRQ.
+                    cursor = false;
+                    hostInput_.clearMouseDirection();
                 }
+                writeVariable(state, cursorFlag, cursor ? 1 : 0);
             }
             if (interactive_ || pendingMushaDirectionInput_) {
                 const int selected = mushaDirectionSelectionForInput(input);
@@ -1126,15 +1144,12 @@ void Pc98ScriptSession::registerNativesInputAndMusha() {
             if (firstWalkCall)
                 writeVariable(state, "CH_PARAM01", readVariable(state, "B_KANJUSEI"));
             wwMushaAdapter_.set_walk_event_context(
-                readVariable(state, "CH_PARAM01"), [this] {
+                readVariable(state, "CH_PARAM01"), [this, &state] {
                     // MUSYAE's XRANDAM(100) uses the same 1..100 conversion
                     // as RANDAM.ASM and consumes one sample from checkpointed
                     // PC-98 random state. This callback is invoked only when
                     // the 80-step threshold is reached and sensitivity >=150.
-                    const auto sample = nextRandomSample();
-                    auto value = ((sample - 1) * 100) / 200 + 1;
-                    if (value > 100) value = 100;
-                    return value == 0 ? 1 : value;
+                    return sourceRandam(state, 100);
                 });
         } else {
             wwMushaAdapter_.set_walk_event_context(0, {});

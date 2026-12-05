@@ -544,7 +544,7 @@ constexpr std::array<TextFaceDefault, 20> kTextFaceDefaults{{
     {39, 275, 14, 120, false},
     {4, 168, 14, 120, true},
     {64, 270, 14, 120, true},
-    {0, 400, 0, 0, false},
+    {0, 0, 1, 1, false},
     {1, 1, 1, 1, false},
     {1, 1, 1, 1, false},
     {39, 275, 14, 120, false},

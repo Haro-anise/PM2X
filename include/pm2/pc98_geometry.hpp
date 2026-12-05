@@ -1,9 +1,6 @@
 #pragma once
 
-// Source-unit-preserving PC-98 geometry contract. GP32 coordinates are kept
-// as separately documented secondary geometry for the other port.
-#include <optional>
-#include <string_view>
+// Source-unit-preserving PC-98 geometry contract.
 namespace pm2::pc98geom {
 
 struct GraphByteX { int value; };
@@ -26,38 +23,11 @@ struct InclusiveGraphBounds { GraphByteX left; ScanlineY top; GraphByteX right; 
 struct InclusivePixelBounds { PixelX left; PixelY top; PixelX right; PixelY bottom; };
 struct HostCanvasPoint { int x; int y; };
 struct HostCanvasRect { int x; int y; int width; int height; };
-struct Gp32LogicalPoint { int x; int y; };
-struct Gp32LogicalRect { int x; int y; int width; int height; };
-
-// Different source coordinate spaces must never silently become interchangeable.
-// "PortSpecific" permits an independently documented GP32-only UI element,
-enum class Gp32SemanticEvidence { Unverified, SameFunctionalElement, PortSpecific };
-enum class GeometryAuthority { Pc98Primary, Gp32X2Secondary };
-struct Gp32Candidate {
-    Gp32LogicalRect logical;
-    Gp32SemanticEvidence semanticEvidence;
-    std::string_view semanticId;
-    std::string_view evidenceId;
-};
-struct GeometryCandidates {
-    std::string_view requestedSemanticId;
-    std::optional<PixelRect> pc98;
-    std::optional<Gp32Candidate> gp32;
-};
-struct ResolvedGeometry {
-    HostCanvasRect rect;
-    GeometryAuthority authority;
-};
-
 inline constexpr int sourcePlaneWidth = 640;
 inline constexpr int sourcePlaneHeight = 400;
 inline constexpr int hostCanvasWidth = 640;
 inline constexpr int hostCanvasHeight = 480;
 inline constexpr int pixelsPerGraphByte = 8;
-inline constexpr int gp32LogicalWidth = 320;
-inline constexpr int gp32LogicalHeight = 240;
-inline constexpr int gp32OutputScale = 2;
-
 [[nodiscard]] constexpr PixelX pixelX(GraphByteX x) noexcept {
     return {x.value * pixelsPerGraphByte};
 }
@@ -71,18 +41,6 @@ inline constexpr int gp32OutputScale = 2;
 [[nodiscard]] constexpr HostCanvasRect canvas(PixelRect r) noexcept {
     return {r.x.value, r.y.value, r.width.value, r.height.value};
 }
-[[nodiscard]] constexpr HostCanvasPoint gp32X2(Gp32LogicalPoint p) noexcept {
-    return {p.x * gp32OutputScale, p.y * gp32OutputScale};
-}
-[[nodiscard]] constexpr HostCanvasRect gp32X2(Gp32LogicalRect r) noexcept {
-    return {r.x * gp32OutputScale, r.y * gp32OutputScale,
-            r.width * gp32OutputScale, r.height * gp32OutputScale};
-}
-[[nodiscard]] constexpr bool valid(Gp32LogicalRect r) noexcept {
-    return r.x >= 0 && r.y >= 0 && r.width > 0 && r.height > 0 &&
-           r.x + r.width <= gp32LogicalWidth &&
-           r.y + r.height <= gp32LogicalHeight;
-}
 [[nodiscard]] constexpr bool valid(HostCanvasRect r) noexcept {
     return r.width > 0 && r.height > 0 && r.x >= 0 && r.y >= 0 &&
            r.x + r.width <= hostCanvasWidth &&
@@ -94,26 +52,6 @@ inline constexpr int gp32OutputScale = 2;
            r.y.value + r.height.value <= sourcePlaneHeight;
 }
 
-// Resolve a *single independently matched semantic element*. A GP32 row is
-// promoted only with positive evidence and a nonempty source reference.
-// Invalid or unmatched candidates fail closed instead of falling through to
-// unrelated coordinates.
-[[nodiscard]] constexpr std::optional<ResolvedGeometry> resolveGeometry(
-    GeometryCandidates c) noexcept {
-    if (c.pc98) {
-        if (!validPc98Source(*c.pc98)) return std::nullopt;
-        return ResolvedGeometry{canvas(*c.pc98), GeometryAuthority::Pc98Primary};
-    }
-    if (c.gp32 && c.gp32->semanticEvidence != Gp32SemanticEvidence::Unverified &&
-        !c.requestedSemanticId.empty() &&
-        c.requestedSemanticId == c.gp32->semanticId &&
-        !c.gp32->evidenceId.empty()) {
-        if (!valid(c.gp32->logical)) return std::nullopt;
-        return ResolvedGeometry{gp32X2(c.gp32->logical),
-                                GeometryAuthority::Gp32X2Secondary};
-    }
-    return std::nullopt;
-}
 [[nodiscard]] constexpr PixelRect halfOpen(InclusiveGraphBounds b) noexcept {
     if (b.right.value < b.left.value || b.bottom.value < b.top.value)
         return {{0}, {0}, {0}, {0}};

@@ -302,7 +302,6 @@ void MushaRuntime::enter(MushaMapResources resources,
     last_direction_y_ = 1;
     resetMovementTimer();
     effect_steps_.clear();
-    last_effect_tick_.reset();
 }
 
 void MushaRuntime::leave() noexcept {
@@ -314,7 +313,6 @@ void MushaRuntime::leave() noexcept {
     last_accounted_tick_.reset();
     resetMovementTimer();
     effect_steps_.clear();
-    last_effect_tick_.reset();
 }
 
 void MushaRuntime::relocate(const MushaRelocate& request) {
@@ -612,8 +610,8 @@ void MushaRuntime::finish_field_effect() noexcept {
     state_.active_effect = 0;
     state_.effect_step = 0;
     state_.effect_wait_ticks = 0;
+    timer8_ = 0;
     effect_steps_.clear();
-    last_effect_tick_.reset();
 }
 
 bool MushaRuntime::apply_field_effect(int effect, std::uint64_t host_tick) {
@@ -627,6 +625,7 @@ bool MushaRuntime::apply_field_effect(int effect, std::uint64_t host_tick) {
         throw Error("Musha field effect requires the source map relocation first");
     }
 
+    advance_clock(host_tick);
     if (state_.active_effect == 0) {
         auto steps = build_effect_steps(effect, state_.fall_effect_length);
         if (steps.empty()) return true;
@@ -634,7 +633,7 @@ bool MushaRuntime::apply_field_effect(int effect, std::uint64_t host_tick) {
         state_.active_effect = effect;
         state_.effect_step = 0;
         state_.effect_wait_ticks = effect_steps_.front().wait_ticks;
-        last_effect_tick_ = host_tick;
+        timer8_ = static_cast<std::uint16_t>(state_.effect_wait_ticks);
         if (effect == 2) {
             state_.pgrand = 0;
             state_.girl_visible = true;
@@ -651,30 +650,20 @@ bool MushaRuntime::apply_field_effect(int effect, std::uint64_t host_tick) {
     if (effect_steps_.empty()) {
         effect_steps_ = build_effect_steps(effect, state_.fall_effect_length);
     }
-    if (!last_effect_tick_) {
-        last_effect_tick_ = host_tick;
+    // VIEWMAP's TIMER_WAIT completes the currently armed word only. A
+    // later frame cannot spend past IRQs on the *next* TIMER_SET.
+    if (timer8_ != 0) {
+        state_.effect_wait_ticks = timer8_;
         return false;
     }
-    if (host_tick < *last_effect_tick_) {
-        return false;
+    ++state_.effect_step;
+    if (static_cast<std::size_t>(state_.effect_step) >= effect_steps_.size()) {
+        finish_field_effect();
+        return true;
     }
-    auto elapsed = host_tick - *last_effect_tick_;
-    while (elapsed >= static_cast<std::uint64_t>(state_.effect_wait_ticks)) {
-        const auto completedWait =
-            static_cast<std::uint64_t>(state_.effect_wait_ticks);
-        elapsed -= completedWait;
-        *last_effect_tick_ += completedWait;
-        ++state_.effect_step;
-        if (static_cast<std::size_t>(state_.effect_step) >= effect_steps_.size()) {
-            finish_field_effect();
-            return true;
-        }
-        state_.effect_wait_ticks =
-            effect_steps_[static_cast<std::size_t>(state_.effect_step)].wait_ticks;
-        begin_effect_step();
-    }
-    state_.effect_wait_ticks -= static_cast<int>(elapsed);
-    last_effect_tick_ = host_tick;
+    state_.effect_wait_ticks = effect_steps_[static_cast<std::size_t>(state_.effect_step)].wait_ticks;
+    timer8_ = static_cast<std::uint16_t>(state_.effect_wait_ticks);
+    begin_effect_step();
     return false;
 }
 
@@ -703,6 +692,8 @@ void MushaRuntime::advance_clock(std::uint64_t host_tick) noexcept {
         const auto elapsed = host_tick - *last_accounted_tick_;
         state_.remaining_time -= static_cast<int>(std::min<std::uint64_t>(
             elapsed, static_cast<std::uint64_t>(state_.remaining_time)));
+        timer8_ = static_cast<std::uint16_t>(timer8_ - std::min<std::uint64_t>(elapsed, timer8_));
+        if (state_.active_effect != 0) state_.effect_wait_ticks = timer8_;
     }
     last_accounted_tick_ = host_tick;
 }
@@ -714,7 +705,8 @@ void MushaRuntime::finishWalkTimer() noexcept {
 }
 
 void MushaRuntime::resetMovementTimer() noexcept {
-    next_movement_tick_.reset();
+    movement_input_wait_ = false;
+    timer8_ = 0;
     pending_movement_x_ = 0;
     pending_movement_y_ = 0;
 }
@@ -845,7 +837,7 @@ MushaStepResult MushaRuntime::step(const MushaStepRequest& request) {
     // blocked step restores the saved location. A final timer wait observes
     // ordinary terrain before the outer MAP_MOVE input loop resumes.
     if (slip_active_) {
-        if (next_movement_tick_ && request.host_tick < *next_movement_tick_) {
+        if (timer8_ != 0) {
             return {false, MushaStepStatus::Normal, snapshot()};
         }
         const auto atr = firstFootAttribute(state_);
@@ -856,7 +848,7 @@ MushaStepResult MushaRuntime::step(const MushaStepRequest& request) {
             pending_movement_x_ = 0;
             pending_movement_y_ = 0;
         } else {
-            next_movement_tick_ = request.host_tick + 7U;
+            timer8_ = 7;
             const MushaCollision collision;
             const auto result = collision.evaluate(*state_.resources, state_,
                                                     slipX, slipY,
@@ -910,7 +902,7 @@ MushaStepResult MushaRuntime::step(const MushaStepRequest& request) {
     // MAP_MOVE checks timeout and EVENT50 only when VRAM98FLAG is zero.
     // VRAM98START resets that flag, then each timer-expired map redraw toggles
     // it; phase one therefore runs one more input/timer cycle before checks.
-    if (!state_.walk_vram_flag) {
+    if (!movement_input_wait_ && !state_.walk_vram_flag) {
         if (state_.remaining_time <= 0) {
             finishWalkTimer();
             state_.walking_step_count = 0;
@@ -940,6 +932,9 @@ MushaStepResult MushaRuntime::step(const MushaStepRequest& request) {
         }
     }
 
+    // The ASM jumps back to MAP_MOVE_MOUSE while TIMER_CHECK is zero.
+    // Re-poll input (including camp), but do not re-enter MAP_MOVE_LOOP.
+    movement_input_wait_ = true;
     if (request.input && request.input->back) {
         finishWalkTimer();
         state_.walking_step_count = 0;
@@ -963,15 +958,16 @@ MushaStepResult MushaRuntime::step(const MushaStepRequest& request) {
     pending_movement_y_ = std::clamp(pending_movement_y_ + inputDy,
                                     -32768, 32767);
 
-    if (next_movement_tick_ && request.host_tick < *next_movement_tick_) {
+    if (timer8_ != 0) {
         return {false, MushaStepStatus::Normal, snapshot()};
     }
 
+    movement_input_wait_ = false;
     const auto dx = (pending_movement_x_ > 0) - (pending_movement_x_ < 0);
     const auto dy = (pending_movement_y_ > 0) - (pending_movement_y_ < 0);
     pending_movement_x_ = 0;
     pending_movement_y_ = 0;
-    next_movement_tick_ = request.host_tick + 7U;
+    timer8_ = 7;
     if (dx == 0 && dy == 0) {
         state_.walk_vram_flag = !state_.walk_vram_flag;
         return {false, MushaStepStatus::Normal, snapshot()};

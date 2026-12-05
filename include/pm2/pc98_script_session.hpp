@@ -3,7 +3,6 @@
 #include "pm2/pc98_child_runtime.hpp"
 #include "pm2/pc98_guest_buffers.hpp"
 #include "pm2/pc98_retail_rng.hpp"
-#include "pm2/pc98_vsync_rng_clock.hpp"
 #include "pm2/audio.hpp"
 #include "pm2/musha_runtime.hpp"
 #include "pm2/wwmusha_adapter.hpp"
@@ -576,6 +575,7 @@ public:
     }
 
     // Host opt-in: expose the original developer shop entries without a key chord.
+    void setDeveloperShopsEnabled(bool enabled);
     void enableDeveloperShops();
     void start(std::string entry = "START.TXT");
     RuntimeResult step(std::size_t maxSteps = 100000);
@@ -585,6 +585,7 @@ public:
     void setPc98GlyphAtlas(const Pc98GlyphAtlas* atlas);
     void setPc98VisualCatalog(const Pc98VisualCatalog* catalog);
     void setInteractive(bool enabled) noexcept { interactive_ = enabled; }
+    void setOpeningPresentationSync(bool enabled) noexcept { openingPresentationSync_ = enabled; }
     // Offline trace-only, NEVER production/graphics-parity.
     void setLogicOnlyRasterSkipForTesting(bool v) noexcept { logicOnlyRasterSkipForTesting_ = v; }
     void setMenuSelection(std::int32_t selection);
@@ -642,13 +643,25 @@ public:
     // Host keyboard input sets the retail opening script's FLAG_SKIP. The
     // script itself decides where that flag changes its flow.
     void requestScriptSkip() noexcept;
-    // Supply the host's monotonic 60 Hz clock.  Production RetailSession calls
+    // Supply the host's monotonic source-IRQ count. Production RetailSession calls
     // this before advancing the VM; direct/headless tests may omit it and keep
     // the deterministic legacy polling fallback.
     void setHostTick60(std::uint64_t tick) noexcept;
+    std::optional<std::uint64_t> lastHostTick60() const noexcept { return hostTick60_; }
     void setHostKeyPressed(Pc98HostKey key, bool pressed) noexcept;
     void clearHostKeys() noexcept;
+    [[nodiscard]] bool hostKeyPressed(Pc98HostKey key) const noexcept {
+        return hostInput_.hostKeyPressed(key);
+    }
+    [[nodiscard]] Pc98MouseButtons hostPhysicalButtons() const noexcept {
+        return hostInput_.hostPhysicalButtons();
+    }
     void clearSourceWaitTimers() noexcept;
+    void stopSourceTimer() noexcept { tickScheduler_.stop(); }
+    void resumeSourceTimer() noexcept { tickScheduler_.resume(); }
+    void saveSourceTimerValues() noexcept;
+    void loadSourceTimerValues() noexcept;
+    std::uint16_t sourceRunCounter() const noexcept { return tickScheduler_.runCounter(); }
     void setHostMousePosition(int x, int y) noexcept;
     void setHostMouseButtons(bool leftDown, bool rightDown) noexcept;
     void setKeyboardMouseEnabled(bool enabled) noexcept;
@@ -838,6 +851,10 @@ private:
     void initializeAnimePresentation();
     void initializeEffectPresentation();
     void advanceVideoEffectSourceTick() noexcept;
+    void importSourceTimerWords() noexcept;
+    void projectSourceTimerWords() noexcept;
+    void advanceSourceInterrupt() noexcept;
+    void advanceSourceMusicInterrupt() noexcept;
     void stageResidentPaletteRecord(PmBasicAbiState& state,
                                     std::int32_t table, std::int32_t record);
     void applyMushaPalette(PmBasicAbiState& state, int record);
@@ -963,7 +980,7 @@ private:
                      bool enforceTextCapacity = true);
     void processNameInChild(PmBasicAbiState& state);
     void writeVariable(PmBasicAbiState& state, const std::string& name,
-                       std::int32_t value) const;
+                       std::int32_t value);
     std::int32_t readVariable(const PmBasicAbiState& state,
                               const std::string& name) const;
     void writeStringVariable(PmBasicAbiState& state, const std::string& name,
@@ -971,6 +988,7 @@ private:
     std::string readStringVariable(const PmBasicAbiState& state,
                                    const std::string& name) const;
     std::int32_t nextRandomSample();
+    std::int32_t sourceRandam(PmBasicAbiState& state, std::uint16_t maximum);
     std::uint16_t readRetailRandomSeed();
     void updateCalendar(PmBasicAbiState& state, std::int32_t operation);
     bool applyClassicSaveFields(const Pc98SaveData& save);
@@ -1001,7 +1019,6 @@ private:
     std::deque<std::int32_t> dialogSelections_;
     std::deque<std::int32_t> randomSamplesForTesting_;
     Pc98RetailRng retailRng_{};
-    Pc98VsyncRngClock rngSourceClock_{};
     std::deque<std::uint16_t> retailTimerSeedsForTesting_;
     std::int32_t iconSearchNext_{};
     std::size_t scriptsLoaded_{};
@@ -1033,6 +1050,7 @@ private:
     Pc98TickScheduler tickScheduler_;
     Pc98HostInput hostInput_;
     bool developerShopsEnabled_{};
+    bool developerShopsOwnsLatch_{}; // host override only, never the original unlock
     RetailAudioState audio_;
     std::vector<RetailAudioState> pendingAudioCommands_;
     std::optional<RetailAudioState> audioRestoreBaseline_;
@@ -1054,6 +1072,7 @@ private:
     std::uint64_t hostLoadSerial_{};
     std::uint64_t mushaPresentationSerial_{};
     bool interactive_{true};
+    bool openingPresentationSync_{};
     bool logicOnlyRasterSkipForTesting_{};
     // The retail BBLOOP handles BBCOMPLIN AX=1 by calling WAITU and loading
     // MAINLOOP. Keep this outer-loop continuation across a yielded host wait.

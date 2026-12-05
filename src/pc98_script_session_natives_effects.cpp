@@ -669,7 +669,7 @@ void Pc98ScriptSession::registerNativesEffects() {
                     runtime_.setVariable("PM2_VSYNC_MAIN_ACTIVE", 0);
                     hostWaitResumeNative_.clear();
                 }
-            } else if (videoEffects_.state().waitTicks == 0) {
+            } else if (readVariable(state, "PM2_VSYNC_MAIN_REMAINING") == 0) {
                 const auto phase = videoEffects_.state().phase;
                 if (selector == Pc98EfcSelector::FadeIn) {
                     commitEfcPalettePhase();
@@ -1010,18 +1010,17 @@ void Pc98ScriptSession::registerNativesEffects() {
         patternDrawTarget_ = false;
         writeVariable(state, "PM2_PIC_DRAW_TARGET", 0);
         writeVariable(state, "PM2_PIC_COPY_DEST_VIRTUAL", 0);
-        if (state.bx < 0 || state.bx > 2) {
-            throw Error("WWANIME window type is outside 0..2");
-        }
         // WIDANIME writes WIDTYPE from BX before every selector dispatch.
         // This selects ARA002 versus ARA003 even when the operation does not
         // reopen or relocate the visible window.
-        anime_.windowType = state.bx;
+        anime_.windowType = static_cast<std::uint16_t>(state.bx);
         // WIDANIME_JMP bounds check is unsigned WORD, after WIDTYPE store.
         if (function < 1 || function > 17) {
             writeVariable(state, "PM2_ANIME_TYPE", anime_.windowType);
             return;
         }
+        // Host bounds checking for dispatch that could index geometry tables.
+        if (anime_.windowType > 2) throw Error("WWANIME window type is outside 0..2");
         // PICTUER LOADPAT_BANKNUM is independent of PM-BASIC MY_PUT_BANK.
         const auto loadBank = [&]() { return readVariable(state, "PM2_PICTUER_LOAD_BANK"); };
         const auto setLoadBank = [&](int bank) {

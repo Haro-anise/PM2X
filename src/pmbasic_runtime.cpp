@@ -239,7 +239,7 @@ std::vector<std::vector<PmToken>> splitCommaExpressions(
 }
 
 bool isInlineControl(std::string_view name) {
-    return name == "GOTO" || name == "LOAD" || name == "RET" || name == "RETURN";
+    return name == "GOTO" || name == "LOAD" || name == "RET" || name == "RETURN" || name == "LOOP" || name == "END";
 }
 
 
@@ -276,6 +276,22 @@ std::vector<std::vector<PmToken>> splitInlineCommands(
     bool assignment = false;
     for (std::size_t index = 0; index < tokens.size(); ++index) {
         const auto& token = tokens[index];
+        // BBCOMPIL::LINEALZE_CMD_DIRECT consumes @ plus one byte.
+        // Keep a terminal @@ attached to a literal text fragment.
+        if (parens == 0 && brackets == 0 && token.kind == PmTokenKind::At &&
+            index + 1 < tokens.size()) {
+            if (tokens[index + 1].kind == PmTokenKind::At && !current.empty() &&
+                (current.front().kind == PmTokenKind::Text ||
+                 current.front().kind == PmTokenKind::String)) {
+                current.push_back(token);
+                current.push_back(tokens[++index]);
+                continue;
+            }
+            if (!current.empty()) result.push_back(std::move(current));
+            current.clear(); assignment = false;
+            result.push_back({token, tokens[++index]});
+            continue;
+        }
         bool boundary = false;
         if (token.kind == PmTokenKind::Identifier && !current.empty() &&
             parens == 0 && brackets == 0) {
@@ -289,6 +305,7 @@ std::vector<std::vector<PmToken>> splitInlineCommands(
             // `... SCHED_MAIN_OK GOTO SCHED_MAIN_LOOP`).
             const bool waitingForControlTarget = current.size() == 1 &&
                 (current.front().lexeme == "GOTO" ||
+                 current.front().lexeme == "LOOP" ||
                  current.front().lexeme == "LOAD");
             const bool plainCommand = previous == PmTokenKind::Identifier &&
                                       !assignment && !waitingForControlTarget;
@@ -2756,6 +2773,27 @@ RuntimeResult PmBasicRuntime::runInternal(const PmScript& script,
         ++result.steps;
         try {
         prepareSourceLine(script, statement);
+        const auto sourceLoopTarget = [&](const std::vector<PmToken>& expression) -> std::optional<std::size_t> {
+            if (expression.empty()) throw Error("LOOP has no counter reference");
+            const auto target = resolveReference(expression, 0, expression.size());
+            const auto count = variable(target);
+            if (count == 0) return std::nullopt;
+            // BBCLRUN_TAG_EXT_LOOP / _D decrement a 16-bit CX, then JCXZ.
+            const auto decremented = platform_ == ScriptPlatform::Pc98Japanese
+                ? signedGuestWord(static_cast<std::uint16_t>(guestWordBits(count) - 1U))
+                : checkedPmInt(static_cast<std::int64_t>(count) - 1, "LOOP counter");
+            setVariable(target, decremented);
+            if (decremented == 0) return std::nullopt;
+            auto bodyStart = instruction;
+            while (bodyStart > 0) {
+                --bodyStart;
+                const auto& candidate = script.statements[bodyStart];
+                if (candidate.kind != PmStatementKind::Empty && candidate.indentation <= statement.indentation)
+                    return bodyStart + 1;
+            }
+            if (!script.statements.empty() && script.statements.front().indentation > statement.indentation) return 0;
+            throw Error("could not locate indented LOOP body");
+        };
         switch (statement.kind) {
         case PmStatementKind::Empty:
         case PmStatementKind::Label:
@@ -2903,8 +2941,12 @@ RuntimeResult PmBasicRuntime::runInternal(const PmScript& script,
                     if (converted.ec == std::errc{} &&
                         converted.ptr == directive.data() + directive.size() &&
                         selected >= 1 && selected <= 9) {
-                        setVariable("PM2_TX_CURRENT", selected);
-                    } else if (!directive.empty()) {
+                        if (platform_ == ScriptPlatform::Pc98Japanese && nativeApi_ && nativeApi_->hasFunction("TXSLCT")) {
+                            if (emitCall("TXSLCT", {{PmToken{PmTokenKind::Integer, std::to_string(selected), statement.location.line, statement.location.column}}})) return result;
+                        } else {
+                            setVariable("PM2_TX_CURRENT", selected);
+                        }
+                    } else if (!directive.empty() && platform_ != ScriptPlatform::Pc98Japanese) {
                         throw Error("unsupported PM-BASIC text directive: @" + directive);
                     }
                 }
@@ -2977,6 +3019,8 @@ RuntimeResult PmBasicRuntime::runInternal(const PmScript& script,
                     continue;
                 }
                 if (directive == "@") {
+                    if (platform_ == ScriptPlatform::Pc98Japanese &&
+                        variable("PM2_VISUAL_CAPTURE_ACTIVE") == 0) continue;
                     setVariable("PM2_VISUAL_CAPTURE_ACTIVE", 0);
                     auto [trace, retrying] = makeResumableStringCall(
                         "__PM2_VISUAL_TEXT", stringVariable("PM2_VISUAL_TEXT"),
@@ -3016,10 +3060,17 @@ RuntimeResult PmBasicRuntime::runInternal(const PmScript& script,
                 if (converted.ec == std::errc{} &&
                     converted.ptr == directive.data() + directive.size() &&
                     selected >= 1 && selected <= 9) {
-                    setVariable("PM2_TX_CURRENT", selected);
+                    if (platform_ == ScriptPlatform::Pc98Japanese && nativeApi_ && nativeApi_->hasFunction("TXSLCT")) {
+                        auto [trace, retrying] = makeResumableSourceCall(
+                            "TXSLCT", {{PmToken{PmTokenKind::Integer, std::to_string(selected), statement.location.line, statement.location.column}}}, statement.location, true, partIndex);
+                        if (dispatchDirect(std::move(trace), retrying,
+                                           "direct text style boundary reached")) return result;
+                    } else {
+                        setVariable("PM2_TX_CURRENT", selected);
+                    }
                     continue;
                 }
-                if (!directive.empty()) {
+                if (!directive.empty() && platform_ != ScriptPlatform::Pc98Japanese) {
                     throw Error("unsupported PM-BASIC direct command: @" + directive);
                 }
             }
@@ -3120,7 +3171,7 @@ RuntimeResult PmBasicRuntime::runInternal(const PmScript& script,
                 const auto condition = evaluateCondition(statement.condition);
                 traceVm("if", statement, condition ? "true" : "false");
                 if (!condition) {
-                    if (!statement.inlineBody.empty()) {
+                    if (!statement.inlineBody.empty() || statement.name == "?") {
                         ++instruction;
                         break;
                     }
@@ -3214,6 +3265,36 @@ RuntimeResult PmBasicRuntime::runInternal(const PmScript& script,
                 }
                 break;
             }
+            if (platform_ == ScriptPlatform::Pc98Japanese &&
+                body.front().kind == PmTokenKind::At && body.size() == 2) {
+                const auto& d = body[1].lexeme;
+                std::string name;
+                std::vector<std::vector<PmToken>> args;
+                if (d == "P") name = "TXPAUSE";
+                else if (d == "C") name = "TXCLR";
+                else if (d == "L") name = "TXLF";
+                else if (d == "T") name = "__PM2_TEXT_TIMER";
+                else if (d.size() == 1 && d[0] >= '1' && d[0] <= '9') {
+                    name = "TXSLCT";
+                    args = {{PmToken{PmTokenKind::Integer, d, statement.location.line,
+                                     statement.location.column}}};
+                } else if (d == "G") {
+                    throw Error("inline IF @G text capture requires a raw buffer");
+                }
+                bool yielded = false;
+                if (!name.empty()) {
+                    auto [trace, retrying] = makeResumableSourceCall(
+                        name, args, statement.location, true, commandIndex);
+                    yielded = dispatchGenerated(std::move(trace), retrying, commandIndex,
+                                                "inline direct command boundary reached");
+                    if (yielded && (stopOnNative || (result.nativeCall &&
+                        result.nativeCall->abi.repeatOnYield))) return result;
+                }
+                if (commandIndex + 1 < commands.size()) context->inlineCommand = commandIndex + 1;
+                else { context->inlineCommand = 0; ++instruction; }
+                if (yielded) return result;
+                break;
+            }
             if (body.front().kind != PmTokenKind::Identifier) {
                 result.reason = RuntimeResult::StopReason::UnsupportedStatement;
                 result.stoppedAt = statement.location;
@@ -3231,6 +3312,14 @@ RuntimeResult PmBasicRuntime::runInternal(const PmScript& script,
                     throw Error("inline GOTO has unknown label: " + body[1].lexeme);
                 }
                 enterTextTarget(*label);
+                break;
+            }
+            if (command == "LOOP") {
+                const std::vector<PmToken> expression(body.begin() + 1, body.end());
+                const auto branch = sourceLoopTarget(expression);
+                if (branch) { instruction = *branch; context->inlineCommand = 0; }
+                else if (commandIndex + 1 < commands.size()) context->inlineCommand = commandIndex + 1;
+                else { context->inlineCommand = 0; ++instruction; }
                 break;
             }
             if (command == "LOAD") {
@@ -3344,50 +3433,8 @@ RuntimeResult PmBasicRuntime::runInternal(const PmScript& script,
             deactivate();
             return result;
         case PmStatementKind::Loop: {
-            if (statement.expression.empty()) {
-                throw Error("LOOP has no counter reference");
-            }
-            const auto target = resolveReference(statement.expression, 0,
-                                                 statement.expression.size());
-            const auto count = variable(target);
-            if (count == 0) {
-                ++instruction;
-                break;
-            }
-            const auto decremented = checkedPmInt(static_cast<std::int64_t>(count) - 1,
-                                                 "LOOP counter");
-            setVariable(target, decremented);
-            if (decremented == 0) {
-                ++instruction;
-                break;
-            }
-            auto bodyStart = instruction;
-            bool foundAnchor = false;
-            while (bodyStart > 0) {
-                --bodyStart;
-                const auto& candidate = script.statements[bodyStart];
-                if (candidate.kind != PmStatementKind::Empty &&
-                    candidate.indentation <= statement.indentation) {
-                    ++bodyStart;
-                    foundAnchor = true;
-                    break;
-                }
-            }
-            // A script may begin directly with an indented loop body: there
-            // is no previous unindented anchor in that case.
-            if (!foundAnchor && !script.statements.empty() &&
-                script.statements.front().indentation > statement.indentation) {
-                bodyStart = 0;
-                foundAnchor = true;
-            }
-            if (!foundAnchor) {
-                result.reason = RuntimeResult::StopReason::UnsupportedStatement;
-                result.stoppedAt = statement.location;
-                result.detail = "could not locate indented LOOP body";
-                deactivate();
-                return result;
-            }
-            instruction = bodyStart;
+            const auto branch = sourceLoopTarget(statement.expression);
+            instruction = branch.value_or(instruction + 1);
             break;
         }
         case PmStatementKind::End:

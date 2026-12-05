@@ -164,6 +164,8 @@ void Pc98ScriptSession::updateTextFacePosition(PmBasicAbiState& state,
     // WID_TEXT_LOCATE writes AX directly to WINDOW_F_BAK (style+10).
     // AX=0 disables the face frame and its backup even for style 11.
     writeVariable(state, textKey("FACE_BACKUP", type), facePosition);
+    writeVariable(state, textKey("FACE_BACKUP_X", type), faceX - (profileWindow ? 2 : 1));
+    writeVariable(state, textKey("FACE_BACKUP_Y", type), faceY - (profileWindow ? 18 : 8));
     // WID_TEXT_LOCATE sets the active text cursor after applying its
     // type-specific profile-window adjustment.
     const auto textX = x + ((type >= 16 && type <= 18)
@@ -661,8 +663,10 @@ bool Pc98ScriptSession::blitAnimePattern(PmBasicAbiState& state,
         if (resourceName.empty()) resourceName = bank->resources[ref.fileIndex];
         return &bank->files[ref.fileIndex].parts[ref.partIndex];
     };
-    const auto* mask = lookup(requestedRecord);
-    const auto* image = lookup(static_cast<std::int64_t>(requestedRecord) + 1);
+    // MASK_PTX/MASK_PTF: MOV CX,NUM and INC CX wrap at 16 bits.
+    const auto number = static_cast<std::uint16_t>(requestedRecord);
+    const auto* mask = lookup(number);
+    const auto* image = lookup(static_cast<std::uint16_t>(number + 1U));
     if (invalidReference) return false;
     const auto workSurface = animeIndexedAraSurface(video_, anime_.windowType);
     const auto kWidth = static_cast<int>(workSurface.width());
@@ -1481,6 +1485,8 @@ bool Pc98ScriptSession::closeMushaDirectionPanel(PmBasicAbiState& state) {
         state.yieldReason = "WIDDIRSL release wait";
         return false;
     }
+    // WIDDIRSL_CLOSE stops the cursor before BTN_OFF.
+    writeVariable(state, "PM2_SOURCE_MOUSE_CURSOR_ACTIVE", 0);
     if (readVariable(state, "PM2_MUSHA_DIRECTION_SELECTION") != 5) {
         (void)paintMushaDirectionPanel(state, 0, false);
         writeVariable(state, "PM2_MUSHA_DIRECTION_SELECTION", 0);
@@ -4141,19 +4147,16 @@ void Pc98ScriptSession::captureTextWindowBackup(PmBasicAbiState& state,
     const bool faceBackupEnabled =
         readVariable(state, textKey("FACE_BACKUP", type)) != 0 &&
         readVariable(state, "PM2_TX_BACK_FLAG") == 0;
-    const auto faceX = readVariable(state, textKey("FACE_X", type));
-    const auto faceY = readVariable(state, textKey("FACE_Y", type));
     const auto faceWidth = readVariable(state, textKey("FACE_WIDTH", type));
     const auto faceHeight = readVariable(state, textKey("FACE_HEIGHT", type));
     if (faceBackupEnabled && faceWidth > 0 && faceHeight > 0) {
         record = -1;
-        const bool profileWindow = type >= 16 && type <= 18;
         // WID_TEXT_LOCATE stores WINDOW_XFB/YFB as faceX-1/Y-8 for the
         // ordinary styles, and faceX-2/Y-18 for profile styles. XFL/YFL
         // remain the declared face-frame dimensions; do not expand this
         // capture beyond the source-owned rectangle.
-        const auto frameX = faceX - (profileWindow ? 2 : 1);
-        const auto frameY = faceY - (profileWindow ? 18 : 8);
+        const auto frameX = readVariable(state, textKey("FACE_BACKUP_X", type));
+        const auto frameY = readVariable(state, textKey("FACE_BACKUP_Y", type));
         if (captureWindowBankRect(state, backupBank, std::max(0, frameX),
                               std::max(0, frameY), faceWidth,
                               faceHeight, record)) {
@@ -4527,8 +4530,10 @@ void Pc98ScriptSession::drawTextFaceFrame(PmBasicAbiState& state, int type,
         : guardianStarWindow ? 2 : 1;
     const auto faceX = readVariable(state, textKey("FACE_X", type));
     const auto faceY = readVariable(state, textKey("FACE_Y", type));
-    const auto frameXOffset = profileWindow ? 2 : 1;
-    const auto frameYOffset = profileWindow ? 18 : 8;
+    const auto frameXOffset = standaloneFrame == 0
+        ? faceX - readVariable(state, textKey("FACE_BACKUP_X", type)) : 1;
+    const auto frameYOffset = standaloneFrame == 0
+        ? faceY - readVariable(state, textKey("FACE_BACKUP_Y", type)) : 8;
     if (faceX < frameXOffset || faceY < frameYOffset) {
         writeVariable(state, "PM2_TXFRAME_FACE_LAST_ERROR", 1);
         writeStringVariable(state, "PM2_TXFRAME_FACE_LAST_ERROR_TEXT",

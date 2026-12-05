@@ -7,6 +7,24 @@
 
 namespace pm2 {
 
+std::uint64_t sourceHostTimerRemaining(const Pc98ScriptSession& session,
+                                       const PM2GameStateView& view) {
+    const auto& d = view.pendingReason;
+    const auto kind = view.pendingHostWait;
+    const char* counter = nullptr;
+    if (kind == PendingHostWaitKind::Timer1) {
+        const bool main = d == "PC-98 demo V-SYNC wait" ||
+            d == "PC-98 text timer wait" || d == "PC-98 typewriter character wait" ||
+            d == "EFC source timer wait" || d == "WWTOUR shock wait" ||
+            d == "ENDING.COM frame pacing" || d == "OPENING.COM frame pacing" ||
+            d == "ITEMSLCT demo V-SYNC wait" || d == "WIDMULT selection V-SYNC wait" ||
+            d == "SLCT demo V-SYNC wait";
+        counter = main ? "PM2_VSYNC_MAIN_REMAINING" : "PM2_TIMER1_REMAINING";
+    } else if (kind == PendingHostWaitKind::Timer2) counter = "PM2_TIMER2_REMAINING";
+    else if (kind == PendingHostWaitKind::Timer7) counter = "PM2_TIMER7_REMAINING";
+    return counter ? static_cast<std::uint64_t>(std::max(0, session.runtime().variable(counter))) : 0;
+}
+
 PM2GameStateView make_game_state_view(const Pc98ScriptSession& session) {
     PM2GameStateView view;
     const auto core = session.snapshot();
@@ -177,21 +195,7 @@ PM2GameStateView make_game_state_view(const Pc98ScriptSession& session) {
                     (last.nativeCall->name == "EFC" &&
                      last.detail == "EFC source timer wait"))) {
             view.pendingHostWait = PendingHostWaitKind::Timer1;
-            const bool vsyncWait =
-                last.detail == "PC-98 demo V-SYNC wait" ||
-                last.detail == "PC-98 text timer wait" ||
-                last.detail == "PC-98 typewriter character wait" ||
-                last.detail == "EFC source timer wait" ||
-                last.detail == "WWTOUR shock wait" ||
-                last.detail == "ENDING.COM frame pacing" ||
-                last.detail == "OPENING.COM frame pacing" ||
-                itemSelectorVsyncWait || dialogSelectorVsyncWait;
-            const auto it = core.numericVariables.find(
-                vsyncWait ? "PM2_VSYNC_MAIN_REMAINING"
-                          : "PM2_TIMER1_REMAINING");
-            if (it != core.numericVariables.end() && it->second > 0) {
-                view.pendingWaitTicks = static_cast<std::uint64_t>(it->second);
-            }
+            view.pendingWaitTicks = sourceHostTimerRemaining(session, view);
         } else if (last.nativeCall->name == "WAIT2") {
             view.pendingHostWait = PendingHostWaitKind::Timer2;
             const auto it = core.numericVariables.find("PM2_TIMER2_REMAINING");
@@ -360,6 +364,12 @@ PM2GameStateView make_game_state_view(const Pc98ScriptSession& session) {
         numeric("PM2_SLCT_FOCUS_LIVE") != 0;
     if (view.sourceSelectorFocusLive)
         view.sourceSelectorFocusedOption = numeric("PM2_SLCT_FOCUS");
+    // START.WIDGAMEN has its own first row (color). ISLCT still holds
+    // WIDONGEN's MT-32/GM index until the display selector returns.
+    if (view.startupSelector == Pc98StartupSelectorKind::Display)
+        view.pendingSelection = view.sourceSelectorFocusLive &&
+            view.sourceSelectorFocusedOption >= 0
+            ? view.sourceSelectorFocusedOption : 0;
     view.sourceDiskErrorWindowOpen =
         (view.pendingNative == "PTLD" || view.pendingNative == "PTLA") &&
         view.pendingHostWait == PendingHostWaitKind::UserAck &&
