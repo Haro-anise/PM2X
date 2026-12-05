@@ -8,12 +8,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <atomic>
+#include <chrono>
 #include <string>
 #include <memory>
 #include <vector>
 #include <mutex>
 #include <thread>
 #include <atomic>
+#include <chrono>
 
 namespace pm2 {
 
@@ -32,6 +34,8 @@ public:
     void update() override;
     void setMuted(bool muted);
     bool muted() const noexcept { return muted_.load(); }
+    void setVolumePercent(int volume);
+    int volumePercent() const noexcept { return volumePercent_.load(); }
 
     bool available() const { std::lock_guard lock(mutex_); return device_ != 0U; }
     std::string currentMusic() const { std::lock_guard lock(mutex_); return currentMusic_; }
@@ -60,12 +64,34 @@ private:
     bool active() const;
     void fillQueue(std::size_t minimumBytes);
     void finishMidi();
+    std::size_t bufferedBytes();
+    void clearOutputBuffer();
+#ifdef PM2X_R36S_PORT
+    static void outputCallback(void* userdata, Uint8* stream, int length);
+    bool writeOutput(const void* samples, std::size_t size);
+    std::mutex outputMutex_;
+    std::vector<Uint8> outputBuffer_;
+    std::size_t outputRead_{};
+    std::size_t outputSize_{};
+    std::atomic<bool> callbackReceivedSignal_{false};
+    std::atomic<bool> callbackExpectPcm_{false};
+    std::atomic<unsigned> callbackShortReads_{0};
+    unsigned reportedShortReads_{};
+    bool loggedCallbackSignal_{};
+    std::chrono::steady_clock::time_point lastSlowRenderLog_{};
+#endif
+
     std::vector<std::int16_t> renderFrames(std::size_t frameCount);
 
     mutable std::recursive_mutex mutex_;
     std::thread producer_;
     std::atomic<bool> stopProducer_{false};
     std::atomic<bool> muted_{false};
+    std::atomic<int> volumePercent_{100};
+#ifdef PM2X_R36S_PORT
+    bool loggedSignal_{};
+    bool loggedQueueFailure_{};
+#endif
     bool primed_{};
     std::uint64_t underruns_{};
     std::uint64_t renderedFrames_{};

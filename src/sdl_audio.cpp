@@ -1,10 +1,14 @@
 #include "pm2/sdl_audio.hpp"
+#ifdef PM2X_R36S_PORT
+#include "pm2/r36s_output_gain.hpp"
+#endif
 #include "pm2/fluid_gm.hpp"
 #include "pm2/mmd_player.hpp"
 #include "pm2/mt32_synth.hpp"
 
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <cctype>
 #include <cmath>
@@ -47,10 +51,63 @@ bool SdlAudioService::initialize() {
     desired.samples = 1024;
     desired.callback = nullptr;
     desired.userdata = nullptr;
+#ifdef PM2X_R36S_PORT
+    // Use a 44.1 kHz stereo PCM callback. Synthesis stays on
+    // the producer thread; the SDL callback only copies buffered PCM.
+    desired.callback = &SdlAudioService::outputCallback;
+    desired.userdata = this;
+#endif
     SDL_AudioSpec obtained{};
+#ifdef PM2X_R36S_PORT
+    const char* requestedOutput = std::getenv("PM2X_AUDIO_DEVICE");
+    if (requestedOutput && !*requestedOutput) requestedOutput = nullptr;
+    const char* requestedDriver = std::getenv("SDL_AUDIODRIVER");
+    const std::string preferred = requestedDriver ? requestedDriver : "";
+    std::vector<std::string> drivers{preferred};
+    for (const char* fallback : {"alsa", "pulseaudio", "pipewire", "oss"}) {
+        if (preferred != fallback) drivers.emplace_back(fallback);
+    }
+    for (const auto& driver : drivers) {
+        // An empty preference lets SDL choose the firmware's default driver.
+        SDL_setenv("SDL_AUDIODRIVER", driver.c_str(), 1);
+        const char* label = driver.empty() ? "auto" : driver.c_str();
+        if (SDL_InitSubSystem(SDL_INIT_AUDIO) != 0) {
+            std::cerr << "R36S audio init (" << label << "): " << SDL_GetError() << '\n';
+            continue;
+        }
+        const char* selectedDriver = SDL_GetCurrentAudioDriver();
+        const std::string_view selected = selectedDriver ? selectedDriver : "";
+        if (preferred.empty() && (selected == "dummy" || selected == "disk")) {
+            std::cerr << "R36S audio: skipping non-speaker driver " << selected << '\n';
+        } else {
+            for (int i = 0; i < SDL_GetNumAudioDevices(0); ++i) {
+                if (const char* name = SDL_GetAudioDeviceName(i, 0))
+                    std::cerr << "R36S audio output " << i << ": " << name << '\n';
+            }
+            const char* output = requestedOutput && std::string_view(requestedOutput) == "default"
+                ? nullptr : requestedOutput;
+            device_ = SDL_OpenAudioDevice(output, 0, &desired, &obtained, 0);
+            if (device_) {
+                std::cerr << "R36S audio transport=callback driver=" << selected
+                          << " output=" << (output ? output : "default")
+                          << " rate=" << obtained.freq << " channels="
+                          << static_cast<int>(obtained.channels)
+                          << " period=" << obtained.samples << '\n';
+                break;
+            }
+            std::cerr << "R36S audio open (" << selected << "): " << SDL_GetError() << '\n';
+        }
+        SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    }
+#else
     device_ = SDL_OpenAudioDevice(nullptr, 0, &desired, &obtained, 0);
+#endif
     if (device_ == 0U) {
+#ifdef PM2X_R36S_PORT
+        lastError_ = "no SDL speaker output could be opened";
+#else
         lastError_ = SDL_GetError() ? SDL_GetError() : "SDL2 could not open an audio device";
+#endif
         return false;
     }
     if (obtained.format != AUDIO_S16SYS || obtained.channels != 2U || obtained.freq <= 0) {
@@ -67,6 +124,15 @@ bool SdlAudioService::initialize() {
     const auto bytesPerFrame = static_cast<std::size_t>(channels_) * sizeof(std::int16_t);
     queuedTargetBytes_ = chunkFrames_ * 5U * bytesPerFrame;
     queuedLowBytes_ = chunkFrames_ * 4U * bytesPerFrame;
+#ifdef PM2X_R36S_PORT
+    // Reserve eight device periods for GS; other modes retain five.
+    outputBuffer_.resize(chunkFrames_ * 8U * bytesPerFrame);
+    callbackShortReads_ = 0;
+    reportedShortReads_ = 0;
+    clearOutputBuffer();
+    callbackReceivedSignal_ = false;
+    loggedCallbackSignal_ = false;
+#endif
     primed_ = false;
     underruns_ = 0;
     renderedFrames_ = 0;
@@ -96,7 +162,7 @@ void SdlAudioService::shutdown() {
     fmEffect_.reset();
     fmEffects_.clear();
     if (device_ != 0U) {
-        SDL_ClearQueuedAudio(device_);
+        clearOutputBuffer();
         SDL_CloseAudioDevice(device_);
     }
     device_ = 0U;
@@ -114,7 +180,19 @@ void SdlAudioService::setMuted(bool muted) {
     if (device_ != 0U) {
         // Discard already mixed output so the UI toggle takes effect at once.
         // The producer continues advancing MIDI while muted.
-        SDL_ClearQueuedAudio(device_);
+        clearOutputBuffer();
+        primed_ = false;
+    }
+}
+
+void SdlAudioService::setVolumePercent(int volume) {
+    std::lock_guard lock(mutex_);
+    const int bounded = std::clamp(volume, 0, 100);
+    if (volumePercent_.exchange(bounded) == bounded) return;
+    if (device_ != 0U) {
+        // Discard queued samples so a menu adjustment has an immediate,
+        // bounded response without restarting the independent producer.
+        clearOutputBuffer();
         primed_ = false;
     }
 }
@@ -155,6 +233,10 @@ void SdlAudioService::playMusic(const std::string& logicalName) {
             musicSampleFrames_ = static_cast<std::size_t>(midiStream_->totalFrames());
             fadeRemaining_ = 0U;
             lastError_.clear();
+#ifdef PM2X_R36S_PORT
+            std::cerr << "R36S BGM backend=" << (musicMode_ == 0 ? "Munt/MT-32" : "FluidSynth/GS")
+                      << " resource=" << logicalName << '\n';
+#endif
             // Commit PCM only after the complete VM audio command batch.
             return;
         }
@@ -271,7 +353,7 @@ void SdlAudioService::resetSession(int mode) {
     std::lock_guard lock(mutex_);
     if (mode < 0 || mode > 2) { resetSourceDriver(mode); return; }
     resetSourceDriver(mode);
-    if (device_ != 0U) SDL_ClearQueuedAudio(device_);
+    if (device_ != 0U) clearOutputBuffer();
     primed_ = false;
     midiStream_.reset();
     midiPlaying_ = false;
@@ -439,21 +521,107 @@ bool SdlAudioService::active() const {
     return !currentMusic_.empty() || bool(fmEffect_);
 }
 
+std::size_t SdlAudioService::bufferedBytes() {
+#ifdef PM2X_R36S_PORT
+    std::lock_guard lock(outputMutex_);
+    return outputSize_;
+#else
+    return SDL_GetQueuedAudioSize(device_);
+#endif
+}
+
+void SdlAudioService::clearOutputBuffer() {
+#ifdef PM2X_R36S_PORT
+    std::lock_guard lock(outputMutex_);
+    callbackExpectPcm_.store(false, std::memory_order_relaxed);
+    outputRead_ = 0;
+    outputSize_ = 0;
+#else
+    SDL_ClearQueuedAudio(device_);
+#endif
+}
+
+#ifdef PM2X_R36S_PORT
+bool SdlAudioService::writeOutput(const void* samples, std::size_t size) {
+    std::lock_guard lock(outputMutex_);
+    const auto capacity = outputBuffer_.size();
+    if (size > capacity - outputSize_) return false;
+    const auto write = (outputRead_ + outputSize_) % capacity;
+    const auto first = std::min(size, capacity - write);
+    const auto* bytes = static_cast<const Uint8*>(samples);
+    std::memcpy(outputBuffer_.data() + write, bytes, first);
+    std::memcpy(outputBuffer_.data(), bytes + first, size - first);
+    outputSize_ += size;
+    return true;
+}
+
+void SdlAudioService::outputCallback(void* userdata, Uint8* stream, int length) {
+    if (length <= 0) return;
+    auto& audio = *static_cast<SdlAudioService*>(userdata);
+    const auto requested = static_cast<std::size_t>(length);
+    std::size_t copied = 0;
+    {
+        std::lock_guard lock(audio.outputMutex_);
+        copied = std::min(requested, audio.outputSize_);
+        if (copied != 0) {
+            const auto capacity = audio.outputBuffer_.size();
+            const auto first = std::min(copied, capacity - audio.outputRead_);
+            std::memcpy(stream, audio.outputBuffer_.data() + audio.outputRead_, first);
+            std::memcpy(stream + first, audio.outputBuffer_.data(), copied - first);
+            audio.outputRead_ = (audio.outputRead_ + copied) % capacity;
+            audio.outputSize_ -= copied;
+        }
+    }
+    if (copied < requested && audio.callbackExpectPcm_.load(std::memory_order_relaxed))
+        audio.callbackShortReads_.fetch_add(1, std::memory_order_relaxed);
+    std::memset(stream + copied, 0, requested - copied);
+    if (!audio.callbackReceivedSignal_.load(std::memory_order_relaxed) &&
+        std::any_of(stream, stream + copied, [](Uint8 byte) { return byte != 0; }))
+        audio.callbackReceivedSignal_.store(true, std::memory_order_relaxed);
+}
+#endif
+
 void SdlAudioService::producerLoop() {
     using namespace std::chrono_literals;
     while (!stopProducer_) {
         {
             std::lock_guard lock(mutex_);
+#ifdef PM2X_R36S_PORT
+            if (!loggedCallbackSignal_ && callbackReceivedSignal_) {
+                loggedCallbackSignal_ = true;
+                std::cerr << "R36S audio callback: delivered nonzero PCM\n";
+            }
+#endif
             try {
                 if (active()) {
-                    const auto queued = SDL_GetQueuedAudioSize(device_);
+                    const auto queued = bufferedBytes();
                     if (primed_ && queued == 0U) ++underruns_;
+#ifdef PM2X_R36S_PORT
+                    // Extra reserve only for GS. Preserve FM/MT-32 latency.
+                    const auto periodBytes = chunkFrames_ * static_cast<std::size_t>(channels_) * sizeof(std::int16_t);
+                    const auto low = musicMode_ == 1 ? periodBytes * 7U : queuedLowBytes_;
+                    const auto target = musicMode_ == 1 ? periodBytes * 8U : queuedTargetBytes_;
+                    if (queued < low) fillQueue(target);
+#else
                     if (queued < queuedLowBytes_) fillQueue(queuedTargetBytes_);
-                    primed_ = active() && SDL_GetQueuedAudioSize(device_) != 0U;
+#endif
+                    primed_ = active() && bufferedBytes() != 0U;
                 } else {
                     primed_ = false;
                 }
+#ifdef PM2X_R36S_PORT
+                callbackExpectPcm_.store(primed_ && active(), std::memory_order_relaxed);
+                const auto shortReads = callbackShortReads_.load(std::memory_order_relaxed);
+                if (shortReads != reportedShortReads_ && (reportedShortReads_ == 0U || shortReads - reportedShortReads_ >= 10U)) {
+                    reportedShortReads_ = shortReads;
+                    std::cerr << "R36S audio callback short reads=" << shortReads
+                              << " mode=" << musicMode_ << " resource=" << currentMusic_ << '\n';
+                }
+#endif
             } catch (const std::exception& ex) {
+#ifdef PM2X_R36S_PORT
+                callbackExpectPcm_.store(false, std::memory_order_relaxed);
+#endif
                 stopMusic();
                 lastError_ = std::string("PCM producer: ") + ex.what();
                 primed_ = false;
@@ -470,26 +638,78 @@ void SdlAudioService::update() {
 
 void SdlAudioService::fillQueue(std::size_t minimumBytes) {
     if (!available()) return;
-    while (static_cast<std::size_t>(SDL_GetQueuedAudioSize(device_)) < minimumBytes) {
-        const auto queued = static_cast<std::size_t>(SDL_GetQueuedAudioSize(device_));
+    const auto bytesPerFrame = static_cast<std::size_t>(channels_) * sizeof(std::int16_t);
+    const auto periodBytes = chunkFrames_ * bytesPerFrame;
+    const auto periods = (minimumBytes + periodBytes - 1U) / periodBytes;
+    // The device can consume a period while it is being synthesized. Bound
+    // each pass so that slow rendering cannot monopolize the command lock.
+    for (std::size_t period = 0; period < periods && !stopProducer_; ++period) {
+        const auto queued = bufferedBytes();
+        if (queued >= minimumBytes) break;
         const auto bytesNeeded = minimumBytes - queued;
-        const auto bytesPerFrame = static_cast<std::size_t>(channels_) * sizeof(std::int16_t);
         const auto frames = std::max<std::size_t>(
             1U, std::min(chunkFrames_, (bytesNeeded + bytesPerFrame - 1U) / bytesPerFrame));
+#ifdef PM2X_R36S_PORT
+        const auto renderStart = std::chrono::steady_clock::now();
+#endif
         auto pcm = renderFrames(frames);
+#ifdef PM2X_R36S_PORT
+        if (musicMode_ == 1 && frames >= chunkFrames_ / 2) {
+            const auto now = std::chrono::steady_clock::now();
+            const auto micros = std::chrono::duration_cast<std::chrono::microseconds>(now-renderStart).count();
+            if (micros > static_cast<long long>(frames)*1000000/sampleRate_ && now-lastSlowRenderLog_ > std::chrono::seconds(1)) {
+                lastSlowRenderLog_ = now;
+                std::cerr << "R36S GS slow render us=" << micros << " frames=" << frames
+                          << " queued_bytes=" << queued << " resource=" << currentMusic_ << '\n';
+            }
+        }
+#endif
         if (pcm.empty()) break;
         const auto bytes = static_cast<Uint32>(pcm.size() * sizeof(std::int16_t));
+#ifdef PM2X_R36S_PORT
+        if (!writeOutput(pcm.data(), bytes)) {
+            lastError_ = "PCM ring buffer full";
+
+            if (!loggedQueueFailure_) {
+                std::cerr << "R36S audio queue: " << lastError_ << '\n';
+                loggedQueueFailure_ = true;
+            }
+#else
         if (SDL_QueueAudio(device_, pcm.data(), bytes) != 0) {
-            lastError_ = SDL_GetError() ? SDL_GetError() : "SDL_QueueAudio failed";
+            lastError_ = SDL_GetError();
+#endif
             break;
         }
         renderedFrames_ += frames;
+#ifdef PM2X_R36S_PORT
+        if (!loggedSignal_ &&
+            std::any_of(pcm.begin(), pcm.end(), [](auto sample) { return sample != 0; })) {
+            loggedSignal_ = true;
+            std::cerr << "R36S audio: buffered nonzero game PCM for callback\n";
+        }
+#endif
         if (!active()) break;
     }
 }
 
 std::vector<std::int16_t> SdlAudioService::renderFrames(std::size_t frameCount) {
     std::vector<std::int16_t> pcm(frameCount * static_cast<std::size_t>(channels_), 0);
+    const auto applyOutputVolume = [this](std::vector<std::int16_t>& samples) {
+        if (muted_.load()) {
+            std::fill(samples.begin(), samples.end(), 0);
+            return;
+        }
+        const int volume = volumePercent_.load();
+#ifdef PM2X_R36S_PORT
+        const int gain = r36sOutputGainPercent(volume);
+        for (auto& sample : samples) sample = r36sOutputSample(sample, gain);
+#else
+        if (volume < 100) {
+            for (auto& sample : samples)
+                sample = static_cast<std::int16_t>(static_cast<int>(sample) * volume / 100);
+        }
+#endif
+    };
     if (fmMusic_) {
         pm2_fm98_mask_fm6(fmMusic_.get(), pm2_fm98_effect_busy(fmEffect_.get()));
         pm2_fm98_render(fmMusic_.get(), pcm.data(), frameCount);
@@ -511,7 +731,7 @@ std::vector<std::int16_t> SdlAudioService::renderFrames(std::size_t frameCount) 
         if (!pm2_fm98_active(fmEffect_.get())) fmEffect_.reset();
     }
     if (!midiPlaying_ || !midiStream_) {
-        if (muted_.load()) std::fill(pcm.begin(), pcm.end(), 0);
+        applyOutputVolume(pcm);
         return pcm;
     }
     const auto request = fadeRemaining_ == 0U ? frameCount :
@@ -546,7 +766,7 @@ std::vector<std::int16_t> SdlAudioService::renderFrames(std::size_t frameCount) 
         initializedMidiMode_ = -1;
     }
     if (!ok || produced < request || (fading && fadeRemaining_ == 0U)) finishMidi();
-    if (muted_.load()) std::fill(pcm.begin(), pcm.end(), 0);
+    applyOutputVolume(pcm);
     return pcm;
 }
 

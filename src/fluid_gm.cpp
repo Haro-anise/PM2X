@@ -8,6 +8,9 @@
 #include <cstdint>
 #include <filesystem>
 #include <limits>
+#ifdef PM2X_R36S_PORT
+#include <iostream>
+#endif
 #include <utility>
 #include <string>
 #include <vector>
@@ -30,9 +33,15 @@ public:
             handle_ = LoadLibraryA("libfluidsynth.dll");
         }
 #else
-        handle_ = dlopen("libfluidsynth.so.3", RTLD_NOW | RTLD_LOCAL);
+        int flags = RTLD_NOW | RTLD_LOCAL;
+#if defined(PM2X_R36S_PORT) && defined(RTLD_NODELETE)
+        // GS can use OpenMP worker threads. Keep their code mapped through
+        // process shutdown, after the last synth instance has been destroyed.
+        flags |= RTLD_NODELETE;
+#endif
+        handle_ = dlopen("libfluidsynth.so.3", flags);
         if (!handle_) {
-            handle_ = dlopen("libfluidsynth.so", RTLD_NOW | RTLD_LOCAL);
+            handle_ = dlopen("libfluidsynth.so", flags);
         }
 #endif
     }
@@ -76,6 +85,7 @@ private:
 struct FluidApi {
     using NewSettings = void* (*)();
     using SetNum = int (*)(void*, const char*, double);
+    using SetInt = int (*)(void*, const char*, int);
     using NewSynth = void* (*)(void*);
     using LoadSf = int (*)(void*, const char*, int);
     using NoteOn = int (*)(void*, int, int, int);
@@ -92,6 +102,7 @@ struct FluidApi {
 
     NewSettings newSettings{};
     SetNum setNum{};
+    SetInt setInt{};
     NewSynth newSynth{};
     LoadSf loadSf{};
     NoteOn noteOn{};
@@ -112,6 +123,7 @@ struct FluidApi {
             reinterpret_cast<NewSettings>(library.lookup("new_fluid_settings"));
         setNum =
             reinterpret_cast<SetNum>(library.lookup("fluid_settings_setnum"));
+        setInt = reinterpret_cast<SetInt>(library.lookup("fluid_settings_setint"));
         newSynth =
             reinterpret_cast<NewSynth>(library.lookup("new_fluid_synth"));
         loadSf =
@@ -209,6 +221,10 @@ bool openFluidInstance(FluidApi& api,
         error = "GM FluidSynth rejected the SDL sample rate";
         return false;
     }
+#ifdef PM2X_R36S_PORT
+    const bool parallel = api.setInt && api.setInt(instance.settings, "synth.cpu-cores", 2) == 0;
+    std::cerr << "R36S GS synth cores=" << (parallel ? 2 : 1) << " rate=" << sampleRate << '\n';
+#endif
     instance.synth = api.newSynth(instance.settings);
     if (instance.synth == nullptr) {
         error = "GM FluidSynth synth allocation failed";
