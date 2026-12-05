@@ -1,0 +1,45 @@
+set(CMAKE_SYSTEM_NAME Linux)
+set(CMAKE_SYSTEM_PROCESSOR aarch64)
+set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+
+if(NOT DEFINED ENV{R36S_TOOLCHAIN} OR "$ENV{R36S_TOOLCHAIN}" STREQUAL "")
+  message(FATAL_ERROR "R36S_TOOLCHAIN must point to Arm GNU Toolchain 11.3.rel1")
+endif()
+file(TO_CMAKE_PATH "$ENV{R36S_TOOLCHAIN}" R36S_TOOLCHAIN)
+
+if(DEFINED ENV{R36S_SYSROOT} AND NOT "$ENV{R36S_SYSROOT}" STREQUAL "")
+  file(TO_CMAKE_PATH "$ENV{R36S_SYSROOT}" R36S_SYSROOT)
+else()
+  message(FATAL_ERROR "R36S_SYSROOT must point to the ArkOS-compatible AArch64 sysroot")
+endif()
+
+set(R36S_TRIPLE aarch64-none-linux-gnu)
+set(R36S_TARGET_LIB "${R36S_SYSROOT}/usr/lib/aarch64-linux-gnu")
+list(APPEND CMAKE_LIBRARY_PATH "${R36S_TARGET_LIB}")
+if(DEFINED ENV{R36S_COMPAT_INCLUDE} AND NOT "$ENV{R36S_COMPAT_INCLUDE}" STREQUAL "")
+  file(TO_CMAKE_PATH "$ENV{R36S_COMPAT_INCLUDE}" R36S_COMPAT_INCLUDE)
+else()
+  message(FATAL_ERROR "R36S_COMPAT_INCLUDE must contain the sysroot pthread.h compatibility override")
+endif()
+set(CMAKE_C_COMPILER "${R36S_TOOLCHAIN}/bin/${R36S_TRIPLE}-gcc")
+set(CMAKE_CXX_COMPILER "${R36S_TOOLCHAIN}/bin/${R36S_TRIPLE}-g++")
+set(CMAKE_AR "${R36S_TOOLCHAIN}/bin/${R36S_TRIPLE}-ar")
+set(CMAKE_RANLIB "${R36S_TOOLCHAIN}/bin/${R36S_TRIPLE}-ranlib")
+set(CMAKE_STRIP "${R36S_TOOLCHAIN}/bin/${R36S_TRIPLE}-strip")
+set(CMAKE_SYSROOT "${R36S_SYSROOT}")
+set(CMAKE_FIND_ROOT_PATH "${R36S_SYSROOT}")
+set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
+
+# Cortex-A35 build: keep IEEE math semantics and avoid LTO while the source
+# renderer/audio behavior is being brought up on ArkOS.
+set(CMAKE_C_FLAGS_INIT "-I${R36S_COMPAT_INCLUDE} -pthread -O2 -DNDEBUG -mcpu=cortex-a35 -ffunction-sections -fdata-sections -fno-fast-math")
+set(CMAKE_CXX_FLAGS_INIT "-I${R36S_COMPAT_INCLUDE} -pthread -O2 -DNDEBUG -mcpu=cortex-a35 -ffunction-sections -fdata-sections -fno-fast-math")
+set(CMAKE_EXE_LINKER_FLAGS_INIT
+  "-pthread -static-libstdc++ -static-libgcc -Wl,--gc-sections -Wl,--as-needed -Wl,-z,relro -Wl,-z,now -Wl,-rpath-link,${R36S_TARGET_LIB} -Wl,-rpath-link,${R36S_SYSROOT}/usr/lib64")
+set(CMAKE_SHARED_LINKER_FLAGS_INIT
+  "-pthread -static-libstdc++ -static-libgcc -Wl,--as-needed -Wl,-z,relro -Wl,-z,now -Wl,-rpath-link,${R36S_TARGET_LIB} -Wl,-rpath-link,${R36S_SYSROOT}/usr/lib64")
+set(CMAKE_BUILD_RPATH "")
+set(CMAKE_INSTALL_RPATH "")

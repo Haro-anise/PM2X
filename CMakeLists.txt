@@ -137,6 +137,19 @@ target_link_libraries(pm2x PRIVATE pm2_retail_core pm2x_mt32_bridge pm2x_fm98 ${
 install(TARGETS pm2x RUNTIME DESTINATION bin)
 install(FILES LICENSE THIRD_PARTY_NOTICES.md DESTINATION share/licenses/pm2x)
 install(FILES third_party/98fmplayer/LICENSE DESTINATION share/licenses/pm2x RENAME 98fmplayer-LICENSE)
+option(PM2X_R36S_PORT "Enable R36S input, display and PCM output" OFF)
+if(PM2X_R36S_PORT)
+  target_sources(pm2x PRIVATE src/r36s_port.cpp)
+  target_compile_definitions(pm2x PRIVATE PM2X_R36S_PORT=1)
+  if(CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_PROCESSOR STREQUAL "aarch64")
+    target_sources(pm2x PRIVATE platform/r36s/glibc217_math.c
+      platform/r36s/glibc_single_threaded_compat.c)
+    target_link_options(pm2x PRIVATE LINKER:--allow-shlib-undefined
+      LINKER:--wrap=exp LINKER:--wrap=exp2 LINKER:--wrap=log
+      LINKER:--wrap=pow LINKER:--wrap=powf)
+  endif()
+endif()
+
 include(CTest)
 if(BUILD_TESTING)
   add_executable(fm98_backend tests/fm98_backend.c)
@@ -166,4 +179,19 @@ if(BUILD_TESTING)
     add_test(NAME ${test} COMMAND ${test} "${PM2X_JP_TEST_DATA}" "${PM2X_JP_TEST_FONT}")
     set_tests_properties(${test} PROPERTIES SKIP_RETURN_CODE 77)
   endforeach()
+  if(PM2X_R36S_PORT AND NOT CMAKE_CROSSCOMPILING)
+    add_executable(r36s_audio_transport tests/r36s_audio_transport.cpp
+      src/sdl_audio.cpp src/fluid_gm.cpp)
+    target_compile_definitions(r36s_audio_transport PRIVATE PM2X_R36S_PORT=1)
+    target_link_libraries(r36s_audio_transport PRIVATE pm2_retail_core pm2x_mt32_bridge
+      pm2x_fm98 ${PM2X_SDL2_LIBRARY} ${CMAKE_DL_LIBS} Threads::Threads)
+    add_test(NAME r36s_audio_transport COMMAND r36s_audio_transport "${PM2X_JP_TEST_DATA}")
+    set_tests_properties(r36s_audio_transport PROPERTIES SKIP_RETURN_CODE 77
+      ENVIRONMENT "SDL_AUDIODRIVER=dummy" TIMEOUT 10)
+    foreach(test IN ITEMS r36s_host_adapter r36s_menu_render)
+      add_executable(${test} tests/${test}.cpp src/r36s_port.cpp)
+      target_link_libraries(${test} PRIVATE pm2_retail_core ${PM2X_SDL2_LIBRARY})
+      add_test(NAME ${test} COMMAND ${test} "${CMAKE_CURRENT_BINARY_DIR}/${test}-output")
+    endforeach()
+  endif()
 endif()

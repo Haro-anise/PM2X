@@ -2,7 +2,7 @@
 
 Experimental C++20 reconstruction of the 1993 Japanese PC-9801 game engine, based on the original 8086 assembly source released by [ritsuro](https://github.com/ritsuro/PrincessMaker2xPC9801). PM2X runs the game logic natively; the executable does not require a PC-98 or x86 CPU emulator.
 
-This is an unofficial, early development snapshot based on internal revision `094a39db5800b439f3d145fbddcad2be8790f832`. It is not a standalone copy of the game. The original Japanese PC-98 retail data and compatible bitmap font must be supplied by the user. This edition is not endorsed by the original rights holders.
+This is an unofficial engine reconstruction. It is not a standalone copy of the game. The original Japanese PC-98 retail data and compatible bitmap font must be supplied by the user. This edition is not endorsed by the original rights holders.
 
 ## Features and status
 
@@ -10,10 +10,10 @@ This is an unofficial, early development snapshot based on internal revision `09
 - Game logic for character creation, scheduling, events, adventure, combat, festivals and classic saves; full playthrough and pixel-perfect parity are not yet established.
 - General MIDI via an external FluidSynth shared library and user-supplied SoundFont.
 - Optional MT-32/CM-32L synthesis via external Munt (`libmt32emu`) and user-supplied ROMs. The MT-32-enabled build and playback were not verified for this release.
-- **Only Linux x86-64 has been built and tested.** No Windows, macOS, Android, ARM or R36S build or device support is claimed.
+- Linux x86-64 is the primary verified desktop configuration. The optional handheld configuration can also be built on an SDL2 host for controller and rendering tests.
 - Japanese PC-9801 original retail edition only. FM background music uses the BSD-2-Clause 98fmplayer PMD/OPNA core. FM effects use an in-memory adapter for the original EFC table and a separate FM6 synthesis instance. FM6 of the music is masked while an effect owns it. This is an approximation of shared-chip behavior, not cycle-exact PMD emulation. The startup audio menu filters unavailable backends.
 
-The native engine snapshot comes from public revision `be5bfd19ef105208f791b78e505d6b7804738941`. It retains the original startup MIDI selection flow and resource mapping. FM uses `.M` tracks, MT-32 uses `.MMD` tracks, and General MIDI uses the corresponding GM variants. The startup menu only offers backends that pass their runtime checks.
+The engine retains the original startup MIDI selection flow and resource mapping. FM uses `.M` tracks, MT-32 uses `.MMD` tracks, and General MIDI uses the corresponding GM variants. The startup menu only offers backends that pass their runtime checks.
 
 ## Build on Linux
 
@@ -28,6 +28,10 @@ ctest --test-dir build --output-on-failure
 
 The FluidSynth library is dynamically loaded at runtime. Install the package appropriate to your distribution. Munt is optional: install compatible `libmt32emu` development headers and a shared library before configuring, or pass `-DPM2X_ENABLE_MT32EMU=OFF` to disable it explicitly. No network fetch is required: the 98fmplayer headless source subset is bundled and built statically.
 
+For the optional handheld configuration, pass `-DPM2X_R36S_PORT=ON` when configuring a separate build directory. It uses SDL GameController mappings, with a raw GO-Super path for R36S, and adds fullscreen settings and callback audio. Default builds keep the desktop window and input paths. See [R36S build and deployment](platform/r36s/README-R36S.txt) for cross-compilation and controls.
+
+The window regression uses optional retail and font fixtures. Pass `-DPM2X_JP_TEST_DATA=/path/to/game` and `-DPM2X_JP_TEST_FONT=/path/to/FONT.BMP` to enable it. CTest reports it as skipped when the fixtures are absent.
+
 ## Run
 
 Extract the original Japanese PC-9801 retail files into a directory (including `LIBINDEX.DIR`, `TXRT.LBX`, `NAMEFILE.EMS`, and the other retail archives). Supply a compatible PC-98 bitmap font as `FONT.BMP` in that directory. The current build checks the original Japanese data fingerprints; patched or alternate editions are not supported. The original EXE is not required for normal native gameplay.
@@ -41,7 +45,7 @@ For optional MT-32 use, set `PM2X_MT32_CONTROL_ROM` and `PM2X_MT32_PCM_ROM` to t
 
 ## Verification
 
-See `FM98_VALIDATION.md` for Linux build, asset-free tests and private FM resource probes. Full retail gameplay, audible comparison with the original hardware, MT-32 playback and other platforms have not been verified.
+See `FM98_VALIDATION.md` for Linux build, asset-free tests and private FM resource probes. The opening regressions check held F3, release, explicit PLUS, and presentation of every scroll and timer-poll frame. Set `PM2X_GEOMETRY_TRACE_PATH` to a writable path to enable geometry diagnostics. Full retail gameplay, comparison with original hardware audio, and physical handheld testing remain outside these checks.
 
 ## Rights and credits
 

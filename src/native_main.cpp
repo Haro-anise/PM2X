@@ -17,6 +17,9 @@
 #include "pm2/retail_shell_bridge.hpp"
 #include "pm2/resource_provider.hpp"
 #include "pm2/sdl2_compat.hpp"
+#ifdef PM2X_R36S_PORT
+#include "pm2/r36s_port.hpp"
+#endif
 #include "pm2/sdl_audio.hpp"
 #include "pm2/shell.hpp"
 #include "pm2/ui_layout_registry.hpp"
@@ -120,6 +123,27 @@ bool pc98_host_key_from_sdl_symbol(SDL_Keycode symbol,
     }
 }
 
+#ifdef PM2X_R36S_PORT
+// HH2D's GO-Super layout. Indexed by SDL logical button.
+constexpr std::array<int, 15> goSuperRawButton{
+    1, 0, 2, 3, 12, 14, 13, 15, 16, 4, 5, 8, 9, 10, 11
+};
+
+bool host_key_action(pm2::Pc98HostKey key, ShellAction& action) {
+    using Key = pm2::Pc98HostKey;
+    switch (key) {
+    case Key::ArrowUp: action = ShellAction::Up; return true;
+    case Key::ArrowDown: action = ShellAction::Down; return true;
+    case Key::ArrowLeft: action = ShellAction::Left; return true;
+    case Key::ArrowRight: action = ShellAction::Right; return true;
+    case Key::PageUp: action = ShellAction::PageUp; return true;
+    case Key::PageDown: action = ShellAction::PageDown; return true;
+    case Key::Enter: action = ShellAction::Confirm; return true;
+    case Key::Escape: action = ShellAction::Back; return true;
+    default: return false;
+    }
+}
+#endif
 
 bool event_action(const SDL_Event& ev, ShellAction& out) {
     if (ev.type == SDL_MOUSEBUTTONDOWN &&
@@ -798,6 +822,21 @@ int main(int argc, char** argv) {
         std::cerr << "Only the original Japanese PC-9801 retail data is supported.\n";
         return 2;
     }
+#ifdef PM2X_R36S_PORT
+    pm2::R36SPortSettings portSettings;
+    std::string portSettingsError;
+    const char* portRootEnv = std::getenv("PM2X_PORT_ROOT");
+    const auto portRoot = portRootEnv != nullptr && *portRootEnv != '\0'
+        ? std::filesystem::path(portRootEnv) : pc98_root.parent_path();
+    const auto portConfigPath = portRoot / "config" / "pm2x.cfg";
+    if (!portSettings.loadOrCreate(portConfigPath, portSettingsError)) {
+        std::cerr << "R36S settings: " << portSettingsError << '\n';
+        return 2;
+    }
+    const char* saveDirectoryEnv = std::getenv("PM2X_SAVE_DIR");
+    const auto portSaveDirectory = saveDirectoryEnv != nullptr && *saveDirectoryEnv != '\0'
+        ? std::filesystem::path(saveDirectoryEnv) : portRoot / "saves";
+#endif
     std::string error;
     pm2::Pc98GlyphAtlas pc98Glyphs;
     std::string fontError;
@@ -810,13 +849,51 @@ int main(int argc, char** argv) {
     const auto* glyphs = hasPc98Glyphs ? &pc98Glyphs : nullptr;
     std::cerr << "PM2X PC-98 native: source VRAM is the only display owner\n";
     std::unique_ptr<pm2::RetailSession> retail;
+#ifdef PM2X_R36S_PORT
+    if (SDL_Init(SDL_INIT_VIDEO) != 0) {
+        std::cerr << "SDL video init failed: " << SDL_GetError() << '\n';
+        return 3;
+    }
+    // The fullscreen handheld uses only the PC-98 software cursor.
+    // Hide the host pointer before creating a window or rendering any frame.
+    SDL_ShowCursor(0);
+    SDL_SetHint("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1");
+    if (!portSettings.controllerMapping.empty()) {
+        const int mappingResult = SDL_GameControllerAddMapping(
+            portSettings.controllerMapping.c_str());
+        if (mappingResult < 0) {
+            std::cerr << "R36S controller mapping rejected: "
+                      << SDL_GetError() << '\n';
+        } else {
+            std::cerr << "R36S GO-Super controller mapping registered\n";
+        }
+    }
+    if (SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER | SDL_INIT_JOYSTICK) != 0) {
+        std::cerr << "SDL GameController init failed: " << SDL_GetError() << '\n';
+    } else {
+        (void)SDL_GameControllerEventState(SDL_ENABLE);
+        (void)SDL_JoystickEventState(SDL_ENABLE);
+    }
+#else
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER) != 0) {
         std::cerr << SDL_GetError() << '\n';
         return 3;
     }
+#endif
+#ifdef PM2X_R36S_PORT
+    SDL_Window* window=SDL_CreateWindow("PM2X R36S",SDL_WINDOWPOS_CENTERED,
+        SDL_WINDOWPOS_CENTERED,640,480,SDL_WINDOW_SHOWN|SDL_WINDOW_FULLSCREEN_DESKTOP);
+#else
     SDL_Window* window=SDL_CreateWindow("PM2X PC-98 Native",SDL_WINDOWPOS_CENTERED,SDL_WINDOWPOS_CENTERED,960,720,SDL_WINDOW_SHOWN|SDL_WINDOW_RESIZABLE);
+#endif
     if (!window) { std::cerr<<SDL_GetError()<<"\n"; SDL_Quit(); return 3; }
+#ifdef PM2X_R36S_PORT
+    SDL_ShowCursor(0);
+#endif
     SDL_Renderer* renderer=SDL_CreateRenderer(window,-1,SDL_RENDERER_ACCELERATED|SDL_RENDERER_PRESENTVSYNC);
+#ifdef PM2X_R36S_PORT
+    const bool rendererHasVsync = renderer != nullptr;
+#endif
     if (!renderer) renderer=SDL_CreateRenderer(window,-1,SDL_RENDERER_SOFTWARE);
     if (!renderer) { std::cerr<<SDL_GetError()<<"\n"; SDL_DestroyWindow(window); SDL_Quit(); return 3; }
     SDL_RenderSetLogicalSize(renderer,640,480);
@@ -824,13 +901,63 @@ int main(int argc, char** argv) {
     if (!texture) { std::cerr<<SDL_GetError()<<"\n"; SDL_DestroyRenderer(renderer); SDL_DestroyWindow(window); SDL_Quit(); return 3; }
 
     SDL_GameController* pad=nullptr;
+#ifdef PM2X_R36S_PORT
+    SDL_Joystick* joystick = nullptr;
+    bool rawGoSuper = false;
+    const char* rawOverride = std::getenv("PM2X_RAW_PAD");
+    const bool defaultMapping = portSettings.usesDefaultControllerMapping();
+    const auto connectPad = [&]() {
+        const int count = SDL_NumJoysticks();
+        std::cerr << "R36S SDL joystick devices: " << count << '\n';
+        for (int i = 0; i < count; ++i) {
+            const char* name = SDL_JoystickNameForIndex(i);
+            SDL_JoystickGUID guid = SDL_JoystickGetDeviceGUID(i);
+            char guidText[33]{};
+            SDL_JoystickGetGUIDString(guid, guidText, sizeof(guidText));
+            const std::string_view deviceName = name ? name : "";
+            const bool knownLayout = deviceName == "GO-Super Gamepad" ||
+                std::string_view(guidText) == "1900bb3e4b4800000011000000010000";
+            const bool rawAllowed = rawOverride ? std::string_view(rawOverride) == "1"
+                                                : knownLayout && defaultMapping;
+            const bool mapped = SDL_IsGameController(i) != 0;
+            std::cerr << "R36S pad " << i << ": " << deviceName
+                      << " guid=" << guidText << " mapped=" << mapped << '\n';
+            if (rawAllowed) {
+                joystick = SDL_JoystickOpen(i);
+                if (joystick && SDL_JoystickNumButtons(joystick) >= 14) {
+                    rawGoSuper = true;
+                    std::cerr << "R36S input backend: raw GO-Super\n";
+                    return;
+                }
+                if (joystick) SDL_JoystickClose(joystick);
+                joystick = nullptr;
+            }
+            if (mapped && (pad = SDL_GameControllerOpen(i))) {
+                joystick = SDL_GameControllerGetJoystick(pad);
+                std::cerr << "R36S input backend: SDL GameController\n";
+                return;
+            }
+        }
+    };
+    const auto closePad = [&]() {
+        if (pad) SDL_GameControllerClose(pad);
+        else if (joystick) SDL_JoystickClose(joystick);
+        pad = nullptr;
+        joystick = nullptr;
+        rawGoSuper = false;
+    };
+    connectPad();
+#else
     for (int i=0;i<SDL_NumJoysticks() && !pad;++i) if (SDL_IsGameController(i)) pad=SDL_GameControllerOpen(i);
+#endif
 
     std::optional<pm2::ResourceProvider> pc98_audio_resources;
     std::unique_ptr<pm2::SdlAudioService> audio;
     try {
+#ifndef PM2X_R36S_PORT
         if (SDL_InitSubSystem(SDL_INIT_AUDIO) != 0)
             throw std::runtime_error(SDL_GetError());
+#endif
         pc98_audio_resources.emplace(pm2::ResourceProvider::open(pc98_root));
         audio = std::make_unique<pm2::SdlAudioService>(
             pc98_audio_resources.value());
@@ -839,6 +966,11 @@ int main(int argc, char** argv) {
             audio.reset();
         } else {
             audio->setMuted(startMuted);
+#ifdef PM2X_R36S_PORT
+            audio->setVolumePercent(portSettings.volumePercent);
+            std::cerr << "R36S game audio volume=" << portSettings.volumePercent
+                      << "% output ceiling=4x (soft-limited) muted=" << audio->muted() << '\n';
+#endif
         }
     } catch (const std::exception& ex) {
         std::cerr << "audio disabled: " << ex.what() << "\n";
@@ -851,25 +983,160 @@ int main(int argc, char** argv) {
     pm2::PresentationInputViewport inputViewport;
     std::pair<int, int> mousePosition{-1, -1};
     pm2::Pc98MouseCursor mouseCursor;
+#ifndef PM2X_R36S_PORT
     bool systemCursorHidden = false;
+#endif
     std::string reportedRenderDiagnostic;
     pm2::HostClock host_clock(pm2::HostClock::Clock::now(),
         pm2::HostClock::Cadence::Pc98Default24kHz);
     pm2::HostFrameCache host_frame_cache;
     pm2::PhysicalInputReleaseGuard input_release_guard;
+#ifdef PM2X_R36S_PORT
+    pm2::R36SPortOverlay portOverlay;
+    bool portResetRequested = false;
+    std::array<bool, SDL_CONTROLLER_BUTTON_MAX> controllerButtonDown{};
+    std::array<bool, SDL_CONTROLLER_BUTTON_MAX> discardedPadDown{};
+    pm2::R36SHeldKeys heldPadKeys;
+    std::optional<pm2::Pc98HostKey> heldVirtualKey;
+    struct PadRepeatOwner {
+        pm2::R36SNavigationRepeat timer;
+        pm2::R36SPortMode mode{pm2::R36SPortMode::Game};
+        pm2::SceneId scene{pm2::SceneId::RetailBoot};
+        std::uint64_t generation{};
+    };
+    std::array<PadRepeatOwner, SDL_CONTROLLER_BUTTON_MAX> padRepeats{};
+    bool displayedStretch43 = false;
+    unsigned startupPadEdges = 0;
+    bool selectChordConsumed = false;
+    bool selectXChordLatched = false;
+    bool startSelectChordLatched = false;
+    bool padLeftTriggerDown = false;
+    bool padRightTriggerDown = false;
+    bool suppressLeftTriggerUntilRelease = false;
+    bool suppressRightTriggerUntilRelease = false;
+    bool sdlMouseLeftDown = false;
+    bool sdlMouseRightDown = false;
+    float controllerCursorX = 320.0F;
+    float controllerCursorY = 240.0F;
+    bool controllerCursorActive = false;
+    auto controllerCursorLastUpdate = std::chrono::steady_clock::now();
+    auto syncPortClockPause = [&]() {
+        if (portOverlay.pausesGame()) host_clock.pause();
+        else if (retail) pm2::syncHostClockModal(host_clock, retail->screenContext());
+        else host_clock.resume();
+    };
+    auto rawControllerTriggerDown = [&](SDL_GameControllerAxis axis) {
+        if (rawGoSuper)
+            return SDL_JoystickGetButton(joystick,
+                axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT ? 6 : 7) != 0;
+        return pad && SDL_GameControllerGetAxis(pad, axis) > 16000;
+    };
+    auto releasePortGameInput = [&]() {
+        suppressLeftTriggerUntilRelease = suppressLeftTriggerUntilRelease ||
+            rawControllerTriggerDown(SDL_CONTROLLER_AXIS_TRIGGERLEFT);
+        suppressRightTriggerUntilRelease = suppressRightTriggerUntilRelease ||
+            rawControllerTriggerDown(SDL_CONTROLLER_AXIS_TRIGGERRIGHT);
+        if (retail) {
+            retail->session().clearHostKeys();
+            retail->session().setHostMouseButtons(false, false);
+            retail->releaseSourceSelectorDrag();
+        }
+        sdlMouseLeftDown = false;
+        sdlMouseRightDown = false;
+        for (auto& repeat : padRepeats) repeat.timer.release();
+        heldPadKeys.clear();
+        heldVirtualKey.reset();
+        portOverlay.clearHeldVirtualKey();
+        input_release_guard.clear();
+        padLeftTriggerDown = false;
+        padRightTriggerDown = false;
+    };
+    // Platform settings control volume only; the original VM owns all music
+    // selection, resource names, driver setup and checkpoint reconciliation.
+    auto applyPortDebug = [&]() {
+        if (retail)
+            retail->session().setDeveloperShopsEnabled(developerShops || portSettings.debug);
+        // The source developer latch is not a host per-frame diagnostic.
+        // Geometry traces are explicitly opt-in via PM2X_GEOMETRY_TRACE_PATH;
+        // never enable synchronous SD-card writes with the cheat toggle.
+    };
+    auto persistPortSettings = [&](int previousVolume, bool previousDebug) {
+        std::string saveError;
+        if (!portSettings.save(portConfigPath, saveError))
+            std::cerr << "R36S settings save: " << saveError << '\n';
+        if (audio && previousVolume != portSettings.volumePercent)
+            audio->setVolumePercent(portSettings.volumePercent);
+        if (previousDebug != portSettings.debug) applyPortDebug();
+    };
+#endif
     auto screenPointToFrame = [&](int logicalX, int logicalY) {
+#ifdef PM2X_R36S_PORT
+        return pm2::r36sScreenToFrame(logicalX, logicalY, displayedStretch43, inputViewport);
+#else
         const auto pointer = pm2::sdl_logical_event_to_640x480(logicalX, logicalY);
         return pointer.inside_viewport ? std::pair{pointer.x, pointer.y} : std::pair{-1, -1};
+#endif
     };
     auto updateHostMousePosition = [&](int logicalX, int logicalY, [[maybe_unused]] bool fromPad = false) {
         if (!retail) return;
         mousePosition = screenPointToFrame(logicalX, logicalY);
+#ifdef PM2X_R36S_PORT
+        const auto pointer = pm2::sdl_logical_event_to_640x480(logicalX, logicalY);
+        if (!fromPad && mousePosition.first >= 0) {
+            controllerCursorX = static_cast<float>(pointer.x);
+            controllerCursorY = static_cast<float>(pointer.y);
+            controllerCursorActive = false;
+        }
+#endif
         const auto [sourceX, sourceY] = inputViewport.toSource(
             mousePosition.first, mousePosition.second);
         if (sourceX >= 0 && sourceY >= 0)
             retail->session().setHostMousePosition(sourceX, sourceY);
     };
 
+#ifdef PM2X_R36S_PORT
+    auto moveControllerCursor = [&]() -> bool {
+        const auto now = std::chrono::steady_clock::now();
+        const float elapsed = std::clamp(
+            std::chrono::duration<float>(now - controllerCursorLastUpdate).count(),
+            0.0F, 0.05F);
+        controllerCursorLastUpdate = now;
+        if (!joystick || portOverlay.mode() != pm2::R36SPortMode::Game || elapsed <= 0.0F)
+            return false;
+        const auto normalizedAxis = [](Sint16 value) {
+            return value < 0 ? static_cast<float>(value) / 32768.0F
+                             : static_cast<float>(value) / 32767.0F;
+        };
+        const float axisX = normalizedAxis(rawGoSuper ? SDL_JoystickGetAxis(joystick, 0) :
+            SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTX));
+        const float axisY = normalizedAxis(rawGoSuper ? SDL_JoystickGetAxis(joystick, 1) :
+            SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTY));
+        const float magnitude = std::sqrt(axisX * axisX + axisY * axisY);
+        const float deadzone = static_cast<float>(portSettings.mouseDeadzone) / 32767.0F;
+        const bool wasActive = controllerCursorActive;
+        if (magnitude > deadzone) {
+            const float strength = std::clamp((magnitude - deadzone) /
+                std::max(0.001F, 1.0F - deadzone), 0.0F, 1.0F);
+            const float speed = 420.0F * portSettings.mouseSensitivity *
+                                strength * strength;
+            const float scale = speed * elapsed / magnitude;
+            controllerCursorX = std::clamp(controllerCursorX + axisX * scale,
+                                            0.0F, 639.0F);
+            controllerCursorY += axisY * scale;
+            controllerCursorActive = true;
+        }
+        const float minY = displayedStretch43 ? 0.0F : static_cast<float>(inputViewport.y);
+        const float maxY = displayedStretch43 ? 479.0F : static_cast<float>(inputViewport.y + inputViewport.height - 1);
+        controllerCursorY = std::clamp(controllerCursorY, minY, maxY);
+        return controllerCursorActive && (!wasActive ||
+            mousePosition != screenPointToFrame(static_cast<int>(controllerCursorX),
+                                               static_cast<int>(controllerCursorY)));
+    };
+    suppressLeftTriggerUntilRelease =
+        rawControllerTriggerDown(SDL_CONTROLLER_AXIS_TRIGGERLEFT);
+    suppressRightTriggerUntilRelease =
+        rawControllerTriggerDown(SDL_CONTROLLER_AXIS_TRIGGERRIGHT);
+#endif
     auto sync_owner_to_scene=[&]() {
         if (!retail) return;
         // A scene intent may not overwrite an explicit Battle or Modal owner.
@@ -898,8 +1165,15 @@ int main(int argc, char** argv) {
             audio_session_valid=false;
             retail=std::make_unique<pm2::RetailSession>(pc98_root);
             retail->enableOpeningPresentationSync();
+#ifdef PM2X_R36S_PORT
+            retail->session().setClassicSaveDirectory(portSaveDirectory);
+#endif
             retail->session().setPc98GlyphAtlas(glyphs);
+#ifdef PM2X_R36S_PORT
+            applyPortDebug();
+#else
             if (developerShops) retail->session().enableDeveloperShops();
+#endif
             const auto capabilities = audio ? audio->sourceAudioCapabilities()
                                             : pm2::SourceAudioCapabilities{};
             if (audio) {
@@ -938,8 +1212,137 @@ int main(int argc, char** argv) {
 
     while (state.running) {
         SDL_Event ev{};
+#ifdef PM2X_R36S_PORT
+        // Consume queued edges first, then reconcile with current device state.
+        // Polled transitions go straight to the same handler as queued edges.
+        int pollButton = 0;
+        int pollRepeat = 0;
+        bool padRepeatEvent = false;
+        bool polling = false;
+        bool padPointerEvent = false;
+        bool padMotionSampled = false;
+        int nextTrigger = 0;
+        const auto nextInput = [&]() {
+            padPointerEvent = false;
+            padRepeatEvent = false;
+            if (!polling && SDL_PollEvent(&ev)) return true;
+            if (!joystick) return false;
+            if (!polling) {
+                polling = true;
+                SDL_JoystickUpdate();
+            }
+            while (pollButton < static_cast<int>(goSuperRawButton.size())) {
+                const int button = pollButton++;
+                const bool pressed = rawGoSuper
+                    ? (goSuperRawButton[button] < SDL_JoystickNumButtons(joystick) &&
+                       SDL_JoystickGetButton(joystick, goSuperRawButton[button]) != 0)
+                    : SDL_GameControllerGetButton(pad, static_cast<SDL_GameControllerButton>(button)) != 0;
+                if (pressed == controllerButtonDown[button]) continue;
+                ev = {};
+                ev.type = pressed ? SDL_CONTROLLERBUTTONDOWN : SDL_CONTROLLERBUTTONUP;
+                ev.cbutton.which = SDL_JoystickInstanceID(joystick);
+                ev.cbutton.button = static_cast<Uint8>(button);
+                return true;
+            }
+            while (pollRepeat < static_cast<int>(padRepeats.size())) {
+                const auto button = pollRepeat++;
+                auto& repeat = padRepeats[button];
+                if (!repeat.timer.armed) continue;
+                const auto generation = retail ? retail->screenContext().generation : 0;
+                if (!controllerButtonDown[button] || discardedPadDown[button] ||
+                    repeat.mode != portOverlay.mode() ||
+                    (repeat.mode == pm2::R36SPortMode::Game &&
+                     (repeat.scene != state.scene || repeat.generation != generation ||
+                      (retail && retail->view().pendingInput == pm2::PendingInputKind::MushaField)))) {
+                    repeat.timer.release();
+                    continue;
+                }
+                if (!repeat.timer.poll(pm2::R36SNavigationRepeat::Clock::now())) continue;
+                ev = {};
+                ev.type = SDL_CONTROLLERBUTTONDOWN;
+                ev.cbutton.which = SDL_JoystickInstanceID(joystick);
+                ev.cbutton.button = static_cast<Uint8>(button);
+                padRepeatEvent = true;
+                return true;
+            }
+            // Deliver stick motion before clicks so the trigger hits the
+            // same position the normal mouse handler just focused.
+            if (!padMotionSampled) {
+                padMotionSampled = true;
+                if (moveControllerCursor()) {
+                    ev = {};
+                    ev.type = SDL_MOUSEMOTION;
+                    ev.motion.x = static_cast<int>(controllerCursorX);
+                    ev.motion.y = static_cast<int>(controllerCursorY);
+                    padPointerEvent = true;
+                    return true;
+                }
+            }
+            if (portOverlay.mode() != pm2::R36SPortMode::Game) return false;
+            while (nextTrigger < 2) {
+                const bool right = nextTrigger++ == 1;
+                auto& suppressed = right ? suppressRightTriggerUntilRelease
+                                         : suppressLeftTriggerUntilRelease;
+                const bool raw = rawControllerTriggerDown(right ? SDL_CONTROLLER_AXIS_TRIGGERRIGHT
+                                                                : SDL_CONTROLLER_AXIS_TRIGGERLEFT);
+                if (!raw) suppressed = false;
+                const bool pressed = raw && !suppressed;
+                if (pressed == (right ? padRightTriggerDown : padLeftTriggerDown)) continue;
+                ev = {};
+                ev.type = pressed ? SDL_MOUSEBUTTONDOWN : SDL_MOUSEBUTTONUP;
+                ev.button.button = right ? SDL_BUTTON_RIGHT : SDL_BUTTON_LEFT;
+                ev.button.x = static_cast<int>(controllerCursorX);
+                ev.button.y = static_cast<int>(controllerCursorY);
+                padPointerEvent = true;
+                return true;
+            }
+            return false;
+        };
+        while (nextInput()) {
+#else
         while (SDL_PollEvent(&ev)) {
+#endif
             if (ev.type==SDL_QUIT) { state.running=false; break; }
+#ifdef PM2X_R36S_PORT
+            if (ev.type == SDL_JOYDEVICEADDED && !joystick)
+                connectPad();
+            if (ev.type == SDL_JOYDEVICEREMOVED && joystick &&
+                SDL_JoystickInstanceID(joystick) == ev.jdevice.which) {
+                closePad();
+                controllerButtonDown.fill(false);
+                discardedPadDown.fill(false);
+                selectChordConsumed = selectXChordLatched = startSelectChordLatched = false;
+                releasePortGameInput();
+                connectPad();
+            }
+            if (rawGoSuper && !polling &&
+                (ev.type == SDL_CONTROLLERBUTTONDOWN || ev.type == SDL_CONTROLLERBUTTONUP))
+                continue;
+            if (rawGoSuper && (ev.type == SDL_JOYBUTTONDOWN || ev.type == SDL_JOYBUTTONUP)) {
+                if (ev.jbutton.which != SDL_JoystickInstanceID(joystick)) continue;
+                const auto match = std::find(goSuperRawButton.begin(), goSuperRawButton.end(),
+                                             ev.jbutton.button);
+                if (match == goSuperRawButton.end()) continue;
+                const bool pressed = ev.type == SDL_JOYBUTTONDOWN;
+                const auto instance = ev.jbutton.which;
+                ev = {};
+                ev.type = pressed ? SDL_CONTROLLERBUTTONDOWN : SDL_CONTROLLERBUTTONUP;
+                ev.cbutton.which = instance;
+                ev.cbutton.button = static_cast<Uint8>(match - goSuperRawButton.begin());
+            }
+            if (ev.type == SDL_CONTROLLERBUTTONDOWN || ev.type == SDL_CONTROLLERBUTTONUP) {
+                if (!joystick || ev.cbutton.which != SDL_JoystickInstanceID(joystick))
+                    continue;
+            }
+            std::optional<ShellAction> mappedPadAction;
+            const bool pointerEvent = ev.type == SDL_FINGERDOWN || ev.type == SDL_MOUSEMOTION ||
+                ev.type == SDL_MOUSEBUTTONDOWN || ev.type == SDL_MOUSEBUTTONUP;
+            if (pointerEvent && portOverlay.mode() != pm2::R36SPortMode::Game) continue;
+            // Some fullscreen drivers emit mouse motion when focus or the
+            // system cursor changes. A physical click hands ownership back.
+            if (controllerCursorActive && !padPointerEvent && ev.type == SDL_MOUSEMOTION)
+                continue;
+#endif
             if (ev.type == SDL_KEYDOWN && !ev.key.repeat &&
                 ev.key.keysym.sym == SDLK_F9) {
                 if (audio) audio->setMuted(!audio->muted());
@@ -947,6 +1350,9 @@ int main(int argc, char** argv) {
             }
 
             // The child does not run its next picker during the palette wait.
+#ifdef PM2X_R36S_PORT
+            bool sourcePaletteBlocksInput = false;
+#endif
             if (retail && retail->view().pendingInput == pm2::PendingInputKind::NewGameSetup) {
                 const auto stage = retail->view().newGameSetup.stage;
                 const auto elapsed = host_clock.tick60() - setupTransitionStart;
@@ -954,8 +1360,42 @@ int main(int argc, char** argv) {
                     (setupEntering && elapsed < setupEntryTicks) ||
                     (outgoingSetup && elapsed < setupOverlapTicks);
                 bool portMenuButton = false;
+#ifdef PM2X_R36S_PORT
+                if (ev.type == SDL_CONTROLLERBUTTONDOWN) {
+                    const int button = static_cast<int>(ev.cbutton.button);
+                    portMenuButton = button == SDL_CONTROLLER_BUTTON_START ||
+                        button == SDL_CONTROLLER_BUTTON_BACK ||
+                        (button == SDL_CONTROLLER_BUTTON_X &&
+                         controllerButtonDown[SDL_CONTROLLER_BUTTON_BACK]);
+                }
+#endif
+#ifdef PM2X_R36S_PORT
+                sourcePaletteBlocksInput = transitionPending;
+                pm2::Pc98HostKey transitionKey{};
+                const bool timerKey = ((ev.type == SDL_CONTROLLERBUTTONDOWN ||
+                    ev.type == SDL_CONTROLLERBUTTONUP) &&
+                    portSettings.keyForButton(ev.cbutton.button, transitionKey) &&
+                    transitionKey == pm2::Pc98HostKey::F3) ||
+                    ((ev.type == SDL_KEYDOWN || ev.type == SDL_KEYUP) &&
+                     ev.key.keysym.sym == SDLK_F3);
+                const bool sourceInputBlocked = transitionPending && !portMenuButton && !timerKey &&
+                    portOverlay.mode() == pm2::R36SPortMode::Game;
+                if (ev.type == SDL_CONTROLLERBUTTONDOWN || ev.type == SDL_CONTROLLERBUTTONUP) {
+                    const auto b = ev.cbutton.button;
+                    if (b < controllerButtonDown.size() && pm2::r36sDiscardPadEdge(
+                            ev.type == SDL_CONTROLLERBUTTONDOWN, sourceInputBlocked,
+                            controllerButtonDown[b], discardedPadDown[b])) continue;
+                }
+                if (sourceInputBlocked && padPointerEvent && ev.type == SDL_MOUSEBUTTONDOWN) {
+                    (ev.button.button == SDL_BUTTON_RIGHT ? suppressRightTriggerUntilRelease
+                                                          : suppressLeftTriggerUntilRelease) = true;
+                    continue;
+                }
+                if (sourceInputBlocked &&
+#else
                 if (transitionPending && !portMenuButton &&
                     !((ev.type == SDL_KEYDOWN || ev.type == SDL_KEYUP) && ev.key.keysym.sym == SDLK_F3) &&
+#endif
                     (ev.type == SDL_MOUSEBUTTONDOWN || ev.type == SDL_FINGERDOWN ||
                      ev.type == SDL_KEYDOWN || ev.type == SDL_CONTROLLERBUTTONDOWN))
                     continue;
@@ -971,8 +1411,17 @@ int main(int argc, char** argv) {
                 retail->session().clearHostKeys();
                 retail->session().setHostMouseButtons(false, false);
                 retail->releaseSourceSelectorDrag();
+#ifdef PM2X_R36S_PORT
+                // SDL background joystick events are enabled on ArkOS. A
+                // fullscreen focus notification is not a physical pad UP.
+                sdlMouseLeftDown = sdlMouseRightDown = false;
+                input_release_guard.clear();
+#endif
             }
             if (retail && (ev.type == SDL_KEYDOWN || ev.type == SDL_KEYUP)) {
+#ifdef PM2X_R36S_PORT
+                if (portOverlay.mode() != pm2::R36SPortMode::Game) continue;
+#endif
                 pm2::Pc98HostKey hostKey{};
                 if (pc98_host_key_from_sdl_symbol(ev.key.keysym.sym, hostKey)) {
                     if (retail->setHostKeyPressedAt(
@@ -989,6 +1438,171 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+#ifdef PM2X_R36S_PORT
+            const bool r36sControllerEvent = ev.type == SDL_CONTROLLERBUTTONDOWN ||
+                                             ev.type == SDL_CONTROLLERBUTTONUP;
+            if (r36sControllerEvent) {
+                const auto button = ev.cbutton.button;
+                const bool pressed = ev.type == SDL_CONTROLLERBUTTONDOWN;
+                if (button >= controllerButtonDown.size()) continue;
+                if (padRepeatEvent) {
+                    if (portOverlay.mode() != pm2::R36SPortMode::Game) {
+                        const int previousVolume = portSettings.volumePercent;
+                        const bool previousDebug = portSettings.debug;
+                        const auto result = portOverlay.handleButton(button, true, portSettings);
+                        if (result.settingsChanged) persistPortSettings(previousVolume, previousDebug);
+                        continue;
+                    }
+                    const auto key = heldPadKeys.key(button);
+                    ShellAction action{};
+                    if (!key || !host_key_action(*key, action)) continue;
+                    mappedPadAction = action;
+                } else {
+                    if (pm2::r36sDiscardPadEdge(pressed, false, controllerButtonDown[button],
+                                                discardedPadDown[button])) continue;
+                    if (controllerButtonDown[button] == pressed) continue;
+                    controllerButtonDown[button] = pressed;
+                    padRepeats[button].timer.release();
+                    const bool traceEdge = startupPadEdges < 16;
+                    if (startupPadEdges < 16) ++startupPadEdges;
+                    if (traceEdge)
+                        std::cerr << "R36S controller edge: SDL button=" << static_cast<int>(button)
+                                  << " state=" << (pressed ? "down" : "up") << '\n';
+                    const bool startDown = controllerButtonDown[SDL_CONTROLLER_BUTTON_START];
+                    const bool selectDown = controllerButtonDown[SDL_CONTROLLER_BUTTON_BACK];
+                    const bool xDown = controllerButtonDown[SDL_CONTROLLER_BUTTON_X];
+                    const auto previousMode = portOverlay.mode();
+                    bool chordHandled = false;
+
+                    if (startDown && selectDown && !startSelectChordLatched) {
+                        portOverlay.openExitConfirm();
+                        startSelectChordLatched = true;
+                        selectChordConsumed = true;
+                        chordHandled = true;
+                    } else if (selectDown && xDown && !startDown &&
+                               !selectXChordLatched) {
+                        portOverlay.openSettings();
+                        selectXChordLatched = true;
+                        selectChordConsumed = true;
+                        chordHandled = true;
+                    }
+
+                    if (button == SDL_CONTROLLER_BUTTON_START && !pressed)
+                        startSelectChordLatched = false;
+                    if ((button == SDL_CONTROLLER_BUTTON_BACK ||
+                         button == SDL_CONTROLLER_BUTTON_X) && !pressed)
+                        selectXChordLatched = false;
+
+                    if (!chordHandled && previousMode == pm2::R36SPortMode::Game &&
+                        button == SDL_CONTROLLER_BUTTON_START && pressed) {
+                        portOverlay.openSettings();
+                        chordHandled = true;
+                    } else if (!chordHandled &&
+                               previousMode == pm2::R36SPortMode::Game &&
+                               button == SDL_CONTROLLER_BUTTON_BACK && pressed) {
+                        chordHandled = true;
+                    } else if (!chordHandled &&
+                               previousMode == pm2::R36SPortMode::Game &&
+                               button == SDL_CONTROLLER_BUTTON_BACK && !pressed) {
+                        if (!selectChordConsumed) portOverlay.toggleKeyboard();
+                        selectChordConsumed = false;
+                        chordHandled = true;
+                    }
+
+                    const int previousVolume = portSettings.volumePercent;
+                    const bool previousDebug = portSettings.debug;
+                    pm2::R36SPortInputResult portInput;
+                    if (!chordHandled && previousMode != pm2::R36SPortMode::Game)
+                        portInput = portOverlay.handleButton(button, pressed, portSettings);
+                    if (portInput.keyChanged && retail && (!portInput.keyDown || !sourcePaletteBlocksInput)) {
+                        if (portInput.keyDown) heldVirtualKey = portInput.key;
+                        else heldVirtualKey.reset();
+                        const bool accepted = retail->setHostKeyPressedAt(
+                            portInput.key, portInput.keyDown, host_clock.tick60());
+                        if (accepted) {
+                            pm2::sync_shell_to_retail(
+                                state, retail->view(), retail->screenContext());
+                        } else if (portInput.keyDown) {
+                            ShellAction action{};
+                            if (host_key_action(portInput.key, action)) mappedPadAction = action;
+                        }
+                        if (retail->stopRequested()) {
+                            state.scene = pm2::SceneId::Quit;
+                            state.running = false;
+                            break;
+                        }
+                    }
+                    if (portInput.settingsChanged) {
+                        persistPortSettings(previousVolume, previousDebug);
+                    }
+                    if (portInput.quitRequested || portInput.resetRequested) {
+                        portResetRequested = portInput.resetRequested;
+                        state.scene = pm2::SceneId::Quit;
+                        state.running = false;
+                    }
+
+                    if (!chordHandled && previousMode == pm2::R36SPortMode::Game &&
+                        button != SDL_CONTROLLER_BUTTON_START &&
+                        button != SDL_CONTROLLER_BUTTON_BACK) {
+                        pm2::Pc98HostKey hostKey{};
+                        const auto previousKey = heldPadKeys.key(button);
+                        const bool mapped = pressed ? portSettings.keyForButton(button, hostKey)
+                                                    : previousKey.has_value();
+                        if (!pressed && previousKey) hostKey = *previousKey;
+                        if (mapped) {
+                            const bool wasHeld = heldPadKeys.held(hostKey);
+                            heldPadKeys.set(button, pressed ? std::optional{hostKey} : std::nullopt);
+                            const bool nowHeld = heldPadKeys.held(hostKey);
+                            const bool accepted = wasHeld == nowHeld || (retail && retail->setHostKeyPressedAt(
+                                hostKey, nowHeld, host_clock.tick60()));
+                            if (accepted) {
+                                pm2::sync_shell_to_retail(
+                                    state, retail->view(), retail->screenContext());
+                            }
+                            ShellAction action{};
+                            if (!accepted && pressed && host_key_action(hostKey, action))
+                                mappedPadAction = action;
+                            if (traceEdge)
+                                std::cerr << "R36S host key=" << static_cast<int>(hostKey)
+                                          << " source_handled=" << accepted
+                                          << " menu_action=" << mappedPadAction.has_value() << '\n';
+                            if (retail && retail->stopRequested()) {
+                                state.scene = pm2::SceneId::Quit;
+                                state.running = false;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (portOverlay.mode() != previousMode) {
+                        releasePortGameInput();
+                        syncPortClockPause();
+                    } else if (pressed && !chordHandled) {
+                        const bool overlayNav = previousMode != pm2::R36SPortMode::Game &&
+                            (button == SDL_CONTROLLER_BUTTON_DPAD_UP ||
+                             button == SDL_CONTROLLER_BUTTON_DPAD_DOWN ||
+                             button == SDL_CONTROLLER_BUTTON_DPAD_LEFT ||
+                             button == SDL_CONTROLLER_BUTTON_DPAD_RIGHT);
+                        const bool gameNav = previousMode == pm2::R36SPortMode::Game &&
+                            mappedPadAction && *mappedPadAction != ShellAction::Confirm &&
+                            *mappedPadAction != ShellAction::Back;
+                        if (overlayNav || gameNav) {
+                            auto& repeat = padRepeats[button];
+                            repeat.mode = previousMode;
+                            repeat.scene = state.scene;
+                            repeat.generation = retail ? retail->screenContext().generation : 0;
+                            repeat.timer.press(pm2::R36SNavigationRepeat::Clock::now());
+                        }
+                    }
+                    if (button == SDL_CONTROLLER_BUTTON_BACK && !pressed) {
+                        selectChordConsumed = false;
+                        startSelectChordLatched = false;
+                    }
+                    if (button == SDL_CONTROLLER_BUTTON_X && !pressed && !selectDown)
+                        selectXChordLatched = false;
+                } // physical edge (not navigation repeat)
+            }
+#endif
             if (retail &&
                 (ev.type == SDL_MOUSEBUTTONDOWN ||
                  ev.type == SDL_MOUSEBUTTONUP) &&
@@ -997,19 +1611,37 @@ int main(int argc, char** argv) {
                 bool leftDown = previous.physicalLeftDown;
                 bool rightDown = previous.physicalRightDown;
                 const bool pressed = ev.type == SDL_MOUSEBUTTONDOWN;
+#ifdef PM2X_R36S_PORT
+                if (ev.button.button == SDL_BUTTON_LEFT)
+                    (padPointerEvent ? padLeftTriggerDown : sdlMouseLeftDown) = pressed;
+                if (ev.button.button == SDL_BUTTON_RIGHT)
+                    (padPointerEvent ? padRightTriggerDown : sdlMouseRightDown) = pressed;
+                leftDown = sdlMouseLeftDown || padLeftTriggerDown;
+                rightDown = sdlMouseRightDown || padRightTriggerDown;
+#else
                 if (ev.button.button == SDL_BUTTON_LEFT) leftDown = pressed;
                 if (ev.button.button == SDL_BUTTON_RIGHT) rightDown = pressed;
+#endif
                 physicalMouseButtonEvent = true;
                 physicalMouseButtonDown = pressed;
                 nextPhysicalLeftDown = leftDown;
                 nextPhysicalRightDown = rightDown;
                 if (!leftDown && !rightDown) retail->releaseSourceSelectorDrag();
+#ifdef PM2X_R36S_PORT
+                if (padPointerEvent) controllerCursorActive = true;
+                if (padPointerEvent || pressed || !controllerCursorActive)
+                    updateHostMousePosition(ev.button.x, ev.button.y, padPointerEvent);
+#else
                 updateHostMousePosition(ev.button.x, ev.button.y);
+#endif
             }
 
             int physical_token = 0;
             bool physical_down = false;
             if (physical_transition(ev, physical_token, physical_down)) {
+#ifdef PM2X_R36S_PORT
+                if (padPointerEvent) physical_token += 0x10000;
+#endif
                 const auto owner = retail ? retail->screenContext().owner()
                                           : pm2::HostScreenOwner::Shell;
                 const auto generation = retail ? retail->screenContext().generation : 0;
@@ -1051,6 +1683,9 @@ int main(int argc, char** argv) {
                     continue;
                 }
             }
+#ifdef PM2X_R36S_PORT
+            if (r36sControllerEvent && !mappedPadAction) continue;
+#endif
 
             if (retail && physicalMouseButtonEvent &&
                 physicalMouseButtonDown &&
@@ -1085,7 +1720,11 @@ int main(int argc, char** argv) {
                 continue;
             }
             if (ev.type == SDL_MOUSEMOTION && retail) {
+#ifdef PM2X_R36S_PORT
+                updateHostMousePosition(ev.motion.x, ev.motion.y, padPointerEvent);
+#else
                 updateHostMousePosition(ev.motion.x, ev.motion.y);
+#endif
                 const auto [lx, ly] = inputViewport.toSource(
                     mousePosition.first, mousePosition.second);
                 if (pm2::focus_retail_ui_pointer_at(
@@ -1119,7 +1758,11 @@ int main(int argc, char** argv) {
                 continue;
             }
             ShellAction action{};
+#ifdef PM2X_R36S_PORT
+            if (mappedPadAction ? (action = *mappedPadAction, true) : event_action(ev, action)) {
+#else
             if (event_action(ev,action)) {
+#endif
                 const auto hostTick = host_clock.tick60();
                 if (retail && pm2::dismiss_empty_battle_modal_on_back(*retail,
                                                                       action)) {
@@ -1148,7 +1791,30 @@ int main(int argc, char** argv) {
         }
         if (!state.running) break;
         if (retail) {
+#ifdef PM2X_R36S_PORT
+            syncPortClockPause();
+            const bool portMenuPausesGame = portOverlay.pausesGame();
+            if (!portMenuPausesGame) {
+                // The VM may reset its input object on restart, and a window
+                // focus notification may clear it. Reassert only missing held
+                // levels, not synthetic DOWN/UP pairs or shell actions.
+                for (std::size_t i = 0; i < pm2::Pc98HostInput::keyCount; ++i) {
+                    const auto key = static_cast<pm2::Pc98HostKey>(i);
+                    if ((heldPadKeys.held(key) || heldVirtualKey == key) &&
+                        !retail->session().hostKeyPressed(key))
+                        retail->session().setHostKeyPressed(key, true);
+                }
+                if (portOverlay.mode() == pm2::R36SPortMode::Game) {
+                    const auto raw = retail->session().hostPhysicalButtons();
+                    const bool left = padLeftTriggerDown || sdlMouseLeftDown;
+                    const bool right = padRightTriggerDown || sdlMouseRightDown;
+                    if (raw.leftDown != left || raw.rightDown != right)
+                        retail->session().setHostMouseButtons(left, right);
+                }
+            }
+#else
             pm2::syncHostClockModal(host_clock, retail->screenContext());
+#endif
             const auto frameTick = host_clock.tick60();
             const auto progress = retail->progress();
             if (retail->shouldExitApplication()) {
@@ -1167,7 +1833,11 @@ int main(int argc, char** argv) {
                 std::cerr << error << "\n";
                 state.running = false;
             }
+#ifdef PM2X_R36S_PORT
+            else if (!portMenuPausesGame && retail->pumpFrameAt(frameTick)) {
+#else
             else if (retail->pumpFrameAt(frameTick)) {
+#endif
                 pm2::sync_shell_to_retail(state, retail->view(), retail->screenContext());
             }
             if ((retail->screenContext().owner() == pm2::HostScreenOwner::Modal &&
@@ -1289,22 +1959,40 @@ int main(int argc, char** argv) {
                 retail->sourceTextWaitCursorOn(), inputViewport);
         }
         bool gamepadCursor = false;
+#ifdef PM2X_R36S_PORT
+        displayedStretch43 = pm2::r36sStretchSource(portSettings.stretch43, inputViewport);
+        gamepadCursor = joystick && controllerCursorActive;
+#endif
         if (!setupPalette && retail && retail->sourceMouseCursorVisible() &&
             (gamepadCursor || SDL_GetMouseFocus() == window)) {
             if (!gamepadCursor) {
                 int windowX = 0, windowY = 0;
                 SDL_GetMouseState(&windowX, &windowY);
+#ifdef PM2X_R36S_PORT
+                int ww = 0, wh = 0;
+                SDL_GetWindowSize(window, &ww, &wh);
+                const auto point = pm2::sdl_pointer_to_logical_640x480(
+                    windowX, windowY, pm2::r36sWindowViewport(ww, wh));
+                mousePosition = point.inside_viewport
+                    ? screenPointToFrame(point.x, point.y) : std::pair{-1, -1};
+#else
                 float logicalX = -1, logicalY = -1;
                 SDL_RenderWindowToLogical(renderer, windowX, windowY,
                                            &logicalX, &logicalY);
                 mousePosition = screenPointToFrame(
                     static_cast<int>(std::floor(logicalX)),
                     static_cast<int>(std::floor(logicalY)));
+#endif
             }
             const auto& view = retail->view();
             const auto palette = pm2::resolve_pc98_display_palette(
                 view.palette, view.pc98DisplayMode);
             auto drawPosition = mousePosition;
+#ifdef PM2X_R36S_PORT
+            if (gamepadCursor)
+                drawPosition = screenPointToFrame(static_cast<int>(controllerCursorX),
+                                                  static_cast<int>(controllerCursorY));
+#endif
             const bool sourceFieldCursor = view.pendingInput == pm2::PendingInputKind::MushaField &&
                 retail->session().runtime().variable("FLAG_DIRSL_OPEN") != 0;
             if (sourceFieldCursor) {
@@ -1316,27 +2004,59 @@ int main(int argc, char** argv) {
                                            drawPosition.second, inputViewport, sourceFieldCursor) ||
                           cursorDrawn;
         }
+#ifdef PM2X_R36S_PORT
+        // A hidden source cursor (palette transitions, text waits, opening,
+        // or an off-screen pointer) must not reveal SDL's default cursor.
+        // Reassert the hide state if a video backend changes it.
+        if (SDL_ShowCursor(-1) > 0) SDL_ShowCursor(0);
+#else
         const bool hideSystemCursor = cursorDrawn || gamepadCursor;
         if (hideSystemCursor != systemCursorHidden) {
             SDL_ShowCursor(hideSystemCursor ? 0 : 1);
             systemCursorHidden = hideSystemCursor;
         }
+#endif
         if (SDL_UpdateTexture(texture,nullptr,frame.pixels.data(),int(frame.width*4)) != 0) {
             std::cerr << SDL_GetError() << '\n';
             break;
         }
+#ifdef PM2X_R36S_PORT
+        if (draw_sdl_frame(renderer, texture, displayedStretch43) != 0) {
+#else
         if (draw_sdl_frame(renderer, texture) != 0) {
+#endif
             std::cerr << SDL_GetError() << '\n';
             break;
         }
+#ifdef PM2X_R36S_PORT
+        portOverlay.draw(renderer, portSettings);
+#endif
         SDL_RenderPresent(renderer);
+#ifdef PM2X_R36S_PORT
+        if (retail && portOverlay.mode() == pm2::R36SPortMode::Game)
+            retail->notifyFramePresented();
+#else
         if (retail) retail->notifyFramePresented();
+#endif
+#ifdef PM2X_R36S_PORT
+        if (!rendererHasVsync) SDL_Delay(16);
+#else
         SDL_Delay(8);
+#endif
     }
 
+#ifdef PM2X_R36S_PORT
+    closePad();
+#else
     if (pad) SDL_GameControllerClose(pad);
+#endif
+#ifndef PM2X_R36S_PORT
     if (systemCursorHidden) SDL_ShowCursor(1);
+#endif
     audio.reset();
     SDL_DestroyTexture(texture); SDL_DestroyRenderer(renderer); SDL_DestroyWindow(window); SDL_Quit();
+#ifdef PM2X_R36S_PORT
+    if (portResetRequested) return 75;
+#endif
     return 0;
 }
