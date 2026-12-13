@@ -47,6 +47,12 @@ For optional MT-32 use, set `PM2X_MT32_CONTROL_ROM` and `PM2X_MT32_PCM_ROM` to t
 
 See `FM98_VALIDATION.md` for Linux build, asset-free tests and private FM resource probes. The opening regressions check held F3, release, explicit PLUS, and presentation of every scroll and timer-poll frame. Set `PM2X_GEOMETRY_TRACE_PATH` to a writable path to enable geometry diagnostics. Full retail gameplay, comparison with original hardware audio, and physical handheld testing remain outside these checks.
 
+## Upstream assembly layout
+
+PM2X is reconstructed module by module from the original PC-9801 assembly source. The directory map below shows how the original `KOSO` modules (main, graphics, disk/EMS, windows, parameters, RPG map, music, endings, and so on) are organized upstream.
+
+![Upstream PC-9801 assembly module directory map](dirlistPM2game.jpg)
+
 ## Rights and credits
 
 The original assembly source is copyright (c) 2025 ritsuro, distributed under the MIT License. See [the original project README and license](https://github.com/ritsuro/PrincessMaker2xPC9801) and the preserved `UPSTREAM_README.md` and `THIRD_PARTY_NOTICES.md`. Rights in the game Princess Maker 2 belong to Takami Akai / Yonago Gainax Co., Ltd.; the original author asks that commercial use of the game system receive permission directly from the rights holder. This repository does not grant rights to the game, its retail assets, trademarks, ROMs or fonts. No retail archives, character-dialogue scripts, ending resources, or game executable are distributed in this engine snapshot. Resident cursor, icon and palette representations are derived from the published original source; the original notices apply to these materials. PM2X engine code uses MIT, subject to the original rights notices. The bundled 98fmplayer code retains its BSD-2-Clause license; see `THIRD_PARTY_NOTICES.md`.
