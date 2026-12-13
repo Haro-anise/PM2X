@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and test (Linux)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake libsdl2-dev libfluidsynth3
+
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DPM2X_ENABLE_MT32EMU=OFF
+
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+  release:
+    name: Package release asset
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake libsdl2-dev libfluidsynth3
+
+      - name: Build
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DPM2X_ENABLE_MT32EMU=OFF
+          cmake --build build -j"$(nproc)"
+
+      - name: Package
+        run: |
+          mkdir -p dist/pm2x
+          cp build/pm2x dist/pm2x/
+          cp README.md LICENSE THIRD_PARTY_NOTICES.md dist/pm2x/
+          tar -czf "pm2x-${GITHUB_REF_NAME}-linux-x86_64.tar.gz" -C dist pm2x
+
+      - name: Upload to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" "pm2x-${GITHUB_REF_NAME}-linux-x86_64.tar.gz" --clobber
